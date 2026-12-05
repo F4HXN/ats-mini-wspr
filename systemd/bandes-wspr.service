@@ -1,0 +1,13 @@
+[Unit]
+Description=Bandes WSPR : changement de bande de l ATS Mini selon l heure
+After=calage-ats.service
+Wants=calage-ats.service
+
+[Service]
+User=radio
+ExecStart=/usr/bin/python3 /opt/ats-mini-wspr/bandes_wspr.py --service
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

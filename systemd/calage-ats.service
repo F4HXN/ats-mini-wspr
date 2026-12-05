@@ -1,0 +1,13 @@
+[Unit]
+Description=Calage ATS : relais rigctld 4532 avec correction de fréquence d après WSPR
+After=rigctld-ats.service network-online.target
+Wants=rigctld-ats.service network-online.target
+
+[Service]
+User=radio
+ExecStart=/usr/bin/python3 /opt/ats-mini-wspr/calage_ats.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,87 @@
+# ATS Mini WSPR
+
+Logiciels Linux pour faire du récepteur **ATS Mini** (ESP32-S3 + SI4732, firmware
+[esp32-si4732/ats-mini](https://github.com/esp32-si4732/ats-mini) v2.48 ou plus récent)
+une station d'écoute **WSPR** autonome avec WSJT-X, pilotée en CAT.
+
+| Logiciel | Rôle |
+|---|---|
+| `poste_ats.py` — **Poste ATS Mini** | interface graphique de commande du poste |
+| `bandes_wspr.py` — **Bandes WSPR** | changement de bande selon un planning horaire (propagation) |
+| `calage_ats.py` — **Calage ATS** | correction automatique de la fréquence d'après les spots WSPR |
+
+![Poste ATS Mini](captures/poste-ats-mini.png)
+![Bandes WSPR](captures/bandes-wspr.png)
+
+## Principe
+
+```
+ATS Mini (USB, CAT Kenwood TS-2000)
+   └─ rigctld  127.0.0.1:4533           (Hamlib, modèle 2014, 115200 bauds)
+        └─ calage_ats.py  127.0.0.1:4532 (relais qui corrige la fréquence)
+             ├─ WSJT-X  (« Hamlib NET rigctl », 127.0.0.1:4532)
+             ├─ bandes_wspr.py
+             └─ poste_ats.py
+```
+
+Tous les logiciels passent par rigctld : ils fonctionnent en même temps sans se gêner.
+
+### Poste ATS Mini
+
+Fréquence à la molette ou aux flèches (pas de 10 Hz à 100 kHz), saisie en kHz, modes
+LSB/USB/AM/FM, VFO A/B, volume, squelch, S-mètre, raccourcis (bandes amateur BLU, FT8,
+radiodiffusion), bascule du planning WSPR. La bande passante, l'AGC et le pas du poste
+ne sont pas accessibles par le CAT et restent à régler sur le poste.
+
+### Bandes WSPR
+
+- planning en heure locale, modifiable dans la fenêtre ; par défaut 07:30 → 40 m,
+  10:30 → 20 m, 15:30 → 40 m, 18:00 → 80 m ;
+- changement uniquement entre deux cycles WSPR (fin de minute impaire, seconde ≥ 55) ;
+- passage manuel immédiat sur une bande (l'automatique se met en pause) ; journal ;
+- `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre.
+
+Réglages : `~/.config/bandes-wspr.json`.
+
+### Calage ATS : correction de fréquence d'après WSPR
+
+Chaque station WSPR décodée est aussi reçue par d'autres stations d'écoute : la base
+publique [wspr.live](https://wspr.live) donne leurs fréquences. Toutes les 10 minutes,
+`calage_ats.py` compare les décodages de WSJT-X de la dernière heure (`ALL_WSPR.TXT`)
+à la médiane des autres stations (au moins 5 spots, chacun vu par au moins 3 autres
+stations) et corrige si l'écart dépasse 0,7 Hz. Le poste est réaccordé entre deux cycles.
+
+La correction est transparente : les logiciels voient la vraie fréquence, le poste reçoit
+la fréquence corrigée. L'erreur de l'ATS Mini n'est **pas proportionnelle** à la fréquence
+(mesuré : environ −70 Hz sur 20 m et +70 Hz sur 40 m), d'où **une correction par bande**,
+mesurée sur les spots de cette bande. Les bandes pas encore mesurées utilisent une
+correction globale en ppm.
+
+![Écran de l'ATS Mini : 7038,529 kHz affiché pour 7038,600 kHz vrais](captures/ats-mini-ecran.png)
+
+État et réglages : `~/.config/calage-ats.json` (affichés et modifiables dans Bandes WSPR :
+mise à jour automatique, remise à zéro).
+
+## Installation
+
+Dépendances : Python 3 avec Tkinter, Hamlib (`rigctld`), WSJT-X.
+
+```sh
+sudo apt install python3-tk libhamlib-utils wsjtx
+sudo git clone https://github.com/F4HXN/ats-mini-wspr /opt/ats-mini-wspr
+```
+
+1. Dans `systemd/*.service`, remplacer `User=radio` par votre utilisateur ; dans
+   `systemd/rigctld-ats.service`, mettre le chemin du poste (`ls /dev/serial/by-id/`).
+2. Installer et démarrer les services :
+   ```sh
+   sudo cp /opt/ats-mini-wspr/systemd/*.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now rigctld-ats calage-ats bandes-wspr
+   ```
+3. Lanceurs : copier `bureau/*.desktop` dans `~/.local/share/applications/` (et sur le bureau).
+4. WSJT-X : Réglages → Radio → *Hamlib NET rigctl*, serveur `127.0.0.1:4532`, mode USB.
+
+## Licence
+
+MIT — F4HXN

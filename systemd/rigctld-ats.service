@@ -1,0 +1,12 @@
+[Unit]
+Description=rigctld ATS Mini (Kenwood TS-2000, 127.0.0.1:4533)
+After=network.target
+
+[Service]
+User=radio
+ExecStart=/usr/bin/rigctld -m 2014 -r /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_XX:XX:XX:XX:XX:XX-if00 -s 115200 -T 127.0.0.1 -t 4533
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

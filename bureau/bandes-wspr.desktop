@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Bandes WSPR
+Comment=Change la bande de l ATS Mini selon l heure (planning, passage manuel)
+Exec=/usr/bin/python3 /opt/ats-mini-wspr/bandes_wspr.py
+Icon=preferences-system-time
+Terminal=false
+Categories=Utility;HamRadio;
+StartupWMClass=bandes-wspr

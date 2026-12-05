@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Poste ATS Mini
+Comment=Commande du récepteur ATS Mini (fréquence, mode, volume, squelch, S-mètre)
+Exec=/usr/bin/python3 /opt/ats-mini-wspr/poste_ats.py
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;HamRadio;
+StartupWMClass=poste-ats
