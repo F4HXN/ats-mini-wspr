@@ -229,6 +229,22 @@ def fin_de_cycle(t):
     return t.minute % 2 == 1 and t.second >= 55
 
 
+def moment_changement(t):
+    """Premier instant, à partir de t, où le service peut changer de bande (fin de cycle WSPR)."""
+    t = t.replace(microsecond=0)
+    if fin_de_cycle(t):
+        return t
+    if t.minute % 2 == 1:
+        return t.replace(second=55)
+    return (t + dt.timedelta(minutes=1)).replace(second=55)
+
+
+def duree_texte(s):
+    s = max(0, int(s))
+    h, m, s = s // 3600, s % 3600 // 60, s % 60
+    return f"{h} h {m:02d} min {s:02d} s" if h else f"{m} min {s:02d} s"
+
+
 # ---------------------------------------------------------------- service
 
 def service():
@@ -400,6 +416,8 @@ def fenetre():
     lbl_bande.pack(anchor="w")
     lbl_creneau = ttk.Label(cadre_etat, text="")
     lbl_creneau.pack(anchor="w", pady=(4, 0))
+    lbl_decompte = ttk.Label(cadre_etat, text="", font=("TkDefaultFont", 13, "bold"), foreground="#0076a5")
+    lbl_decompte.pack(anchor="w", pady=(4, 0))
     lbl_attente = ttk.Label(cadre_etat, text="")
     lbl_attente.pack(anchor="w")
     lbl_erreur = ttk.Label(cadre_etat, text="", foreground="#c0392b", wraplength=520)
@@ -657,6 +675,49 @@ def fenetre():
     txt.pack(fill="both", expand=True)
     dernier_journal = [None]
 
+    def decompte(e):
+        """Texte « Changement de bande dans … → bande » d'après l'état du service."""
+        if not e.get("auto") or e.get("attente"):
+            return ""
+        now = dt.datetime.now().astimezone()
+        suffixe = ""
+        if e.get("mode") == "propagation":
+            pr = e.get("prop")
+            if not (pr and pr.get("depuis")):
+                return ""
+            cfg = lire_config()
+            periode = e.get("periode", "nuit")
+            liste = cfg[periode]
+            depuis = dt.datetime.fromisoformat(pr["depuis"]).astimezone()
+            if pr["n"]:
+                cible = depuis + dt.timedelta(minutes=pr["max_min"])
+            else:
+                cible = max(now, depuis + dt.timedelta(minutes=pr["vide_min"]))
+                suffixe = " si toujours rien"
+            vers = liste[(liste.index(pr["bande"]) + 1) % len(liste)] if pr["bande"] in liste else liste[0]
+            # passage jour / nuit avant l'échéance ?
+            lever = dt.datetime.fromisoformat(e["lever"]).astimezone()
+            coucher = dt.datetime.fromisoformat(e["coucher"]).astimezone()
+            if periode == "jour":
+                bascule, autre, quoi = coucher, cfg["nuit"], "coucher du soleil"
+            else:
+                bascule = lever if lever > now else lever + dt.timedelta(days=1)
+                autre, quoi = cfg["jour"], "lever du soleil"
+            if bascule < cible:
+                cible = bascule
+                vers = pr["bande"] if pr["bande"] in autre else autre[0]
+                suffixe = f" ({quoi})"
+            if vers == pr["bande"]:
+                return ""
+        else:
+            p = e.get("prochain")
+            if not p:
+                return ""
+            cible, vers = dt.datetime.fromisoformat(p["quand"]).astimezone(), p["bande"]
+        quand = moment_changement(cible)
+        return (f"Changement de bande dans {duree_texte((quand - now).total_seconds())} → {vers}"
+                f"{suffixe}   (à {quand:%H:%M:%S})")
+
     def rafraichir():
         try:
             with open(ETAT, encoding="utf-8") as f:
@@ -669,6 +730,7 @@ def fenetre():
             lbl_bande.config(text="Planificateur arrêté")
             lbl_creneau.config(text="Le service bandes-wspr ne tourne pas.")
             lbl_attente.config(text="")
+            lbl_decompte.config(text="")
         else:
             if e.get("freq"):
                 lbl_bande.config(text=f"{e.get('bande') or 'hors bande'} — {e['freq'] / 1000:,.3f} kHz"
@@ -682,14 +744,8 @@ def fenetre():
             elif e.get("mode") == "propagation":
                 if pr and pr.get("depuis"):
                     depuis = dt.datetime.fromisoformat(pr["depuis"]).astimezone()
-                    vide = depuis + dt.timedelta(minutes=pr["vide_min"])
-                    fin = depuis + dt.timedelta(minutes=pr["max_min"])
                     texte = (f"Mode auto ({e.get('periode')}) : {pr['bande']} depuis {depuis:%H:%M}, "
-                             f"{pr['n']} décodage{'s' if pr['n'] > 1 else ''}"
-                             + (f"   ·   bande suivante à {fin:%H:%M}" if pr["n"]
-                                else f"   ·   bande suivante à {vide:%H:%M} si toujours rien"
-                                if dt.datetime.now().astimezone() < vide
-                                else "   ·   rien décodé : bande suivante à la fin du cycle"))
+                             f"{pr['n']} décodage{'s' if pr['n'] > 1 else ''}")
                 else:
                     texte = f"Mode auto ({e.get('periode')}) : mise en route"
             else:
@@ -705,6 +761,7 @@ def fenetre():
                 jour = "" if quand.date() == dt.date.today() else " (demain)"
                 texte += f"   ·   prochain : {p['debut']}{jour} → {p['bande']}"
             lbl_creneau.config(text=texte)
+            lbl_decompte.config(text=decompte(e))
             lbl_attente.config(text=f"Passage sur {e['attente']} à la fin du cycle WSPR en cours (minute impaire)"
                                if e.get("attente") else "")
         lbl_erreur.config(text=("Erreur : " + e["erreur"]) if e.get("erreur") and not vieux else "")

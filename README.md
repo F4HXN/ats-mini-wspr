@@ -49,6 +49,7 @@ Deux modes, au choix dans la fenêtre :
 Dans les deux modes :
 
 - changement uniquement entre deux cycles WSPR (fin de minute impaire, seconde ≥ 55) ;
+- décompte jusqu'au prochain changement de bande ;
 - passage manuel immédiat sur une bande (l'automatique se met en pause) ; journal ;
 - `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre.
 
