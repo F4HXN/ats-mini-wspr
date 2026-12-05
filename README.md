@@ -35,8 +35,19 @@ ne sont pas accessibles par le CAT et restent à régler sur le poste.
 
 ### Bandes WSPR
 
-- planning en heure locale, modifiable dans la fenêtre ; par défaut 07:30 → 40 m,
-  10:30 → 20 m, 15:30 → 40 m, 18:00 → 80 m ;
+Deux modes, au choix dans la fenêtre :
+
+- **mode planifié** : planning en heure locale, modifiable dans la fenêtre ; par défaut
+  07:30 → 40 m, 10:30 → 20 m, 15:30 → 40 m, 18:00 → 80 m ;
+- **mode auto (propagation)** : une liste de bandes pour la nuit (par défaut 80, 60 et
+  40 m) et une pour le jour (40, 30, 20, 17, 15, 12 et 10 m). Le jour va du lever au
+  coucher du soleil, calculés pour la station (`STATION`, latitude et longitude, à
+  adapter dans `bandes_wspr.py`). Le poste reste 15 min sur une bande si WSJT-X n'y
+  décode rien (lu dans `ALL_WSPR.TXT`), 1 h sinon, puis passe à la suivante. Les deux
+  durées se règlent dans la fenêtre. Une bande changée à la main est suivie ;
+
+Dans les deux modes :
+
 - changement uniquement entre deux cycles WSPR (fin de minute impaire, seconde ≥ 55) ;
 - passage manuel immédiat sur une bande (l'automatique se met en pause) ; journal ;
 - `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre.

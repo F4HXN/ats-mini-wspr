@@ -8,12 +8,17 @@ Le poste est piloté par rigctld (service « rigctld-ats », 127.0.0.1:4532), pa
 WSJT-X réglé sur « Hamlib NET rigctl ». Les changements automatiques se font juste avant
 un nouveau cycle WSPR (fin de minute impaire) pour ne jamais couper une réception.
 
-Le planning est en heure locale ; chaque créneau dure jusqu'au début du suivant, le
-dernier de la journée se prolonge jusqu'au premier du lendemain.
+Deux modes :
+  - planifié : le planning est en heure locale ; chaque créneau dure jusqu'au début du
+    suivant, le dernier de la journée se prolonge jusqu'au premier du lendemain ;
+  - auto (propagation) : une liste de bandes pour la nuit et une pour le jour (lever et
+    coucher du soleil calculés pour la station) ; le poste reste sur une bande 15 min si
+    WSJT-X n'y décode rien, 1 h sinon, puis passe à la suivante de la liste.
 """
 
 import datetime as dt
 import json
+import math
 import os
 import socket
 import subprocess
@@ -25,6 +30,8 @@ ETAT = os.path.expanduser("~/.local/state/bandes-wspr/etat.json")
 RIGCTLD = ("127.0.0.1", 4532)
 SERVICES = ["rigctld-ats", "calage-ats", "bandes-wspr"]
 CALAGE = os.path.expanduser("~/.config/calage-ats.json")
+ALL_WSPR = os.path.expanduser("~/.local/share/WSJT-X/ALL_WSPR.TXT")
+STATION = (43.95, 6.88)      # latitude, longitude de la station (ici JN33KW) : à adapter
 
 # Fréquences d'affichage WSPR (USB) en Hz, et limites des bandes pour reconnaître la bande.
 BANDES = {
@@ -50,6 +57,11 @@ DEFAUT = {
     ],
     "manuel": None,
     "manuel_n": 0,
+    "mode": "planifie",                     # « planifie » ou « propagation »
+    "nuit": ["80m", "60m", "40m"],
+    "jour": ["40m", "30m", "20m", "17m", "15m", "12m", "10m"],
+    "vide_min": 15,                         # rien décodé pendant ce temps : bande suivante
+    "max_min": 60,                          # durée maximale sur une bande qui décode
 }
 
 
@@ -77,7 +89,63 @@ def lire_config():
     cfg["creneaux"] = sorted(
         (c for c in cfg["creneaux"] if c.get("bande") in BANDES and _heure_ok(c.get("debut"))),
         key=lambda c: minutes(c["debut"]))
+    if cfg["mode"] not in ("planifie", "propagation"):
+        cfg["mode"] = "planifie"
+    for periode in ("nuit", "jour"):
+        liste = [b for b in BANDES if b in (cfg[periode] or [])]   # toujours dans l'ordre des fréquences
+        cfg[periode] = liste or list(DEFAUT[periode])
+    for k in ("vide_min", "max_min"):
+        try:
+            cfg[k] = max(4, int(cfg[k]))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAUT[k]
+    cfg["max_min"] = max(cfg["max_min"], cfg["vide_min"])
     return cfg
+
+
+def soleil(jour):
+    """Lever et coucher du soleil à la station (datetime UTC), formules de la NOAA."""
+    lat, lon = STATION
+    g = 2 * math.pi / 365 * (jour.timetuple().tm_yday - 1)
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    phi = math.radians(lat)
+    x = math.cos(math.radians(90.833)) / (math.cos(phi) * math.cos(decl)) - math.tan(phi) * math.tan(decl)
+    ha = math.degrees(math.acos(max(-1.0, min(1.0, x))))
+    minuit = dt.datetime(jour.year, jour.month, jour.day, tzinfo=dt.timezone.utc)
+    return (minuit + dt.timedelta(minutes=720 - 4 * (lon + ha) - eqt),
+            minuit + dt.timedelta(minutes=720 - 4 * (lon - ha) - eqt))
+
+
+def periode_de(t_utc):
+    lever, coucher = soleil(t_utc.date())
+    return ("jour" if lever <= t_utc < coucher else "nuit"), lever, coucher
+
+
+def decodages(bande, depuis_utc):
+    """Nombre de stations décodées par WSJT-X sur la bande depuis l'instant donné (ALL_WSPR.TXT)."""
+    n = 0
+    try:
+        with open(ALL_WSPR, encoding="utf-8", errors="replace") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200_000))
+            f.readline()
+            for l in f:
+                c = l.split()
+                if len(c) < 6:
+                    continue
+                try:
+                    t = dt.datetime.strptime(c[0] + c[1], "%y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
+                    freq = float(c[4]) * 1e6
+                except ValueError:
+                    continue
+                if t >= depuis_utc and bande_de(freq) == bande:
+                    n += 1
+    except OSError:
+        pass
+    return n
 
 
 def _heure_ok(h):
@@ -177,6 +245,8 @@ def service():
     manuel_vu = None
     auto_avant = None
     freq, erreur, dernier_poll = None, None, 0
+    prop = None              # mode propagation : {"periode", "bande", "depuis" (UTC), "n"}
+    dernier_compte = 0
 
     while True:
         now = dt.datetime.now()
@@ -184,10 +254,13 @@ def service():
         actif, debut, prochain, t_prochain = creneau_actif(cfg, now)
         cle = f"{debut:%Y-%m-%d %H:%M} {actif['bande']}" if actif else None
 
-        if cfg["auto"] != auto_avant:
+        if (cfg["auto"], cfg["mode"]) != auto_avant:
             if auto_avant is not None:
-                note("Changement automatique " + ("repris" if cfg["auto"] else "mis en pause"))
-            applique, auto_avant = None, cfg["auto"]
+                if cfg["auto"] != auto_avant[0]:
+                    note("Changement automatique " + ("repris" if cfg["auto"] else "mis en pause"))
+                if cfg["mode"] != auto_avant[1]:
+                    note("Mode " + ("auto (propagation)" if cfg["mode"] == "propagation" else "planifié"))
+            applique, prop, auto_avant = None, None, (cfg["auto"], cfg["mode"])
 
         # Passage manuel demandé par la fenêtre : appliqué tout de suite.
         if cfg["manuel_n"] != manuel_vu:
@@ -213,7 +286,61 @@ def service():
                 freq, erreur = None, f"rigctld injoignable : {e}"
 
         attente = None
-        if cfg["auto"] and actif and cle != applique and freq is not None:
+        maintenant_utc = dt.datetime.now(dt.timezone.utc)
+        periode, lever, coucher = periode_de(maintenant_utc)
+        if cfg["auto"] and cfg["mode"] == "propagation" and freq is not None:
+            liste = cfg[periode]
+            actuelle = bande_de(freq)
+            if prop is None or prop["periode"] != periode or prop["bande"] not in liste:
+                # début du mode, passage jour/nuit ou liste modifiée
+                b = actuelle if actuelle in liste else liste[0]
+                prop = {"periode": periode, "bande": b, "depuis": None, "n": 0}
+                note(f"Mode auto, {periode} : bandes {' '.join(liste)}, départ sur {b}")
+            elif prop["depuis"] and actuelle and actuelle != prop["bande"]:
+                # bande changée à la main (poste ATS Mini, WSJT-X) : on la suit
+                prop.update(bande=actuelle, depuis=maintenant_utc, n=0)
+                note(f"Bande changée à la main : {actuelle}, suivie par le mode auto")
+
+            if prop["depuis"] is None:
+                if actuelle == prop["bande"]:
+                    prop["depuis"] = maintenant_utc
+                elif fin_de_cycle(now):
+                    try:
+                        regler_bande(prop["bande"])
+                        freq = BANDES[prop["bande"]][0]
+                        prop["depuis"] = maintenant_utc
+                        note(f"Mode auto : passage sur {prop['bande']} ({freq / 1000:.1f} kHz)")
+                        erreur = None
+                    except Exception as e:  # noqa: BLE001
+                        erreur = f"passage sur {prop['bande']} : {e}"
+                        note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
+                        time.sleep(5)
+                else:
+                    attente = prop["bande"]
+            else:
+                if time.monotonic() - dernier_compte > 30 or fin_de_cycle(now):
+                    dernier_compte = time.monotonic()
+                    prop["n"] = decodages(prop["bande"], prop["depuis"])
+                duree = (maintenant_utc - prop["depuis"]).total_seconds() / 60
+                if fin_de_cycle(now) and (duree >= cfg["max_min"] or (duree >= cfg["vide_min"] and prop["n"] == 0)):
+                    suivante = liste[(liste.index(prop["bande"]) + 1) % len(liste)]
+                    raison = (f"rien décodé en {cfg['vide_min']} min" if prop["n"] == 0
+                              else f"{prop['n']} décodages en {cfg['max_min']} min")
+                    if suivante == prop["bande"]:
+                        prop.update(depuis=maintenant_utc, n=0)
+                    else:
+                        try:
+                            regler_bande(suivante)
+                            freq = BANDES[suivante][0]
+                            note(f"{prop['bande']} : {raison} → {suivante} ({freq / 1000:.1f} kHz)")
+                            prop.update(bande=suivante, depuis=maintenant_utc, n=0)
+                            erreur = None
+                        except Exception as e:  # noqa: BLE001
+                            erreur = f"passage sur {suivante} : {e}"
+                            note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
+                            time.sleep(5)
+
+        if cfg["auto"] and cfg["mode"] == "planifie" and actif and cle != applique and freq is not None:
             voulu = BANDES[actif["bande"]][0]
             if freq == voulu:
                 applique = cle                       # déjà sur la bonne fréquence
@@ -235,6 +362,12 @@ def service():
             "freq": freq,
             "bande": bande_de(freq),
             "auto": cfg["auto"],
+            "mode": cfg["mode"],
+            "periode": periode,
+            "lever": lever.isoformat(timespec="minutes"),
+            "coucher": coucher.isoformat(timespec="minutes"),
+            "prop": dict(prop, depuis=prop["depuis"].isoformat(timespec="seconds") if prop["depuis"] else None,
+                         vide_min=cfg["vide_min"], max_min=cfg["max_min"]) if prop else None,
             "creneau": actif,
             "prochain": dict(prochain, quand=t_prochain.isoformat(timespec="minutes")) if prochain else None,
             "attente": attente,
@@ -252,7 +385,7 @@ def fenetre():
 
     racine = tk.Tk(className="bandes-wspr")
     racine.title("Bandes WSPR — ATS Mini")
-    racine.minsize(560, 600)
+    racine.minsize(660, 600)
     style = ttk.Style()
     style.configure("Grand.TLabel", font=("TkDefaultFont", 20, "bold"))
     style.configure("Titre.TLabel", font=("TkDefaultFont", 10, "bold"))
@@ -349,8 +482,22 @@ def fenetre():
         cfg["auto"] = var_auto.get()
         ecrire_json(CONFIG, cfg)
 
-    ttk.Checkbutton(principal, text="Changement automatique selon le planning",
-                    variable=var_auto, command=basculer_auto).pack(anchor="w", pady=(10, 0))
+    ligne_auto = ttk.Frame(principal)
+    ligne_auto.pack(anchor="w", pady=(10, 0))
+    ttk.Checkbutton(ligne_auto, text="Changement automatique :",
+                    variable=var_auto, command=basculer_auto).pack(side="left")
+    var_mode = tk.StringVar(value=lire_config()["mode"])
+
+    def changer_mode():
+        cfg = lire_config()
+        cfg["mode"] = var_mode.get()
+        ecrire_json(CONFIG, cfg)
+        montrer_mode()
+
+    ttk.Radiobutton(ligne_auto, text="mode planifié", value="planifie", variable=var_mode,
+                    command=changer_mode).pack(side="left", padx=(10, 0))
+    ttk.Radiobutton(ligne_auto, text="mode auto (propagation)", value="propagation", variable=var_mode,
+                    command=changer_mode).pack(side="left", padx=(10, 0))
 
     # --- passage manuel
     cadre_man = ttk.LabelFrame(principal, text="Passer maintenant sur (met l'automatique en pause)", padding=8)
@@ -366,9 +513,68 @@ def fenetre():
         ttk.Button(cadre_man, text=b, width=6, command=lambda b=b: manuel(b)).grid(
             row=i // 5, column=i % 5, padx=3, pady=3)
 
+    # --- mode auto (propagation)
+    zone_mode = ttk.Frame(principal)
+    zone_mode.pack(fill="x")
+    cadre_prop = ttk.LabelFrame(zone_mode, text="Mode auto : bandes selon le jour et la nuit", padding=8)
+    lbl_soleil = ttk.Label(cadre_prop, text="")
+    lbl_soleil.grid(row=0, column=0, columnspan=len(BANDES) + 1, sticky="w")
+    vars_bandes = {}
+
+    def enregistrer_bandes():
+        cfg = lire_config()
+        for p in ("nuit", "jour"):
+            choix = [b for b in BANDES if vars_bandes[p][b].get()]
+            if not choix:
+                messagebox.showerror("Bandes WSPR", f"Il faut au moins une bande pour la {p}.")
+                vars_bandes[p][cfg[p][0]].set(True)
+                return
+            cfg[p] = choix
+        ecrire_json(CONFIG, cfg)
+
+    cfg0 = lire_config()
+    for r, p in enumerate(("nuit", "jour"), start=1):
+        ttk.Label(cadre_prop, text=p.capitalize(), width=6).grid(row=r, column=0, sticky="w", pady=2)
+        vars_bandes[p] = {}
+        for i, b in enumerate(BANDES):
+            v = tk.BooleanVar(value=b in cfg0[p])
+            vars_bandes[p][b] = v
+            ttk.Checkbutton(cadre_prop, text=b, variable=v, command=enregistrer_bandes).grid(
+                row=r, column=i + 1, sticky="w", padx=1)
+    ligne_durees = ttk.Frame(cadre_prop)
+    ligne_durees.grid(row=3, column=0, columnspan=len(BANDES) + 1, sticky="w", pady=(6, 0))
+    var_vide = tk.StringVar(value=str(cfg0["vide_min"]))
+    var_max = tk.StringVar(value=str(cfg0["max_min"]))
+
+    def enregistrer_durees(*_):
+        try:
+            vide, mx = int(var_vide.get()), int(var_max.get())
+        except ValueError:
+            return
+        cfg = lire_config()
+        cfg["vide_min"], cfg["max_min"] = vide, mx
+        ecrire_json(CONFIG, cfg)
+
+    ttk.Label(ligne_durees, text="Bande suivante après").pack(side="left")
+    ttk.Spinbox(ligne_durees, from_=4, to=120, increment=1, width=4, textvariable=var_vide,
+                command=enregistrer_durees).pack(side="left", padx=4)
+    ttk.Label(ligne_durees, text="min sans décodage, sinon après").pack(side="left")
+    ttk.Spinbox(ligne_durees, from_=10, to=240, increment=5, width=4, textvariable=var_max,
+                command=enregistrer_durees).pack(side="left", padx=4)
+    ttk.Label(ligne_durees, text="min").pack(side="left")
+    var_vide.trace_add("write", enregistrer_durees)
+    var_max.trace_add("write", enregistrer_durees)
+
     # --- planning
-    cadre_plan = ttk.LabelFrame(principal, text="Planning (heure locale)", padding=8)
-    cadre_plan.pack(fill="x", pady=(8, 0))
+    cadre_plan = ttk.LabelFrame(zone_mode, text="Planning (heure locale)", padding=8)
+
+    def montrer_mode():
+        if var_mode.get() == "propagation":
+            cadre_plan.pack_forget()
+            cadre_prop.pack(fill="x", pady=(8, 0))
+        else:
+            cadre_prop.pack_forget()
+            cadre_plan.pack(fill="x", pady=(8, 0))
     lignes_cadre = ttk.Frame(cadre_plan)
     lignes_cadre.pack(fill="x")
     lignes = []
@@ -442,6 +648,7 @@ def fenetre():
                command=lambda: (remplir(DEFAUT["creneaux"]), marquer())).pack(side="left", padx=6)
     lbl_modif.pack(anchor="w", pady=(4, 0))
     remplir(lire_config()["creneaux"])
+    montrer_mode()
 
     # --- journal
     cadre_j = ttk.LabelFrame(principal, text="Journal", padding=6)
@@ -469,9 +676,31 @@ def fenetre():
             else:
                 lbl_bande.config(text="Poste injoignable")
             c, p = e.get("creneau"), e.get("prochain")
-            texte = "Pause : bande choisie à la main" if not e.get("auto") else (
-                f"Créneau en cours : depuis {c['debut']} → {c['bande']}" if c else "Aucun créneau")
-            if p and e.get("auto"):
+            pr = e.get("prop")
+            if not e.get("auto"):
+                texte = "Pause : bande choisie à la main"
+            elif e.get("mode") == "propagation":
+                if pr and pr.get("depuis"):
+                    depuis = dt.datetime.fromisoformat(pr["depuis"]).astimezone()
+                    vide = depuis + dt.timedelta(minutes=pr["vide_min"])
+                    fin = depuis + dt.timedelta(minutes=pr["max_min"])
+                    texte = (f"Mode auto ({e.get('periode')}) : {pr['bande']} depuis {depuis:%H:%M}, "
+                             f"{pr['n']} décodage{'s' if pr['n'] > 1 else ''}"
+                             + (f"   ·   bande suivante à {fin:%H:%M}" if pr["n"]
+                                else f"   ·   bande suivante à {vide:%H:%M} si toujours rien"
+                                if dt.datetime.now().astimezone() < vide
+                                else "   ·   rien décodé : bande suivante à la fin du cycle"))
+                else:
+                    texte = f"Mode auto ({e.get('periode')}) : mise en route"
+            else:
+                texte = f"Créneau en cours : depuis {c['debut']} → {c['bande']}" if c else "Aucun créneau"
+            if e.get("lever"):
+                lv = dt.datetime.fromisoformat(e["lever"]).astimezone()
+                cc = dt.datetime.fromisoformat(e["coucher"]).astimezone()
+                lbl_soleil.config(text=f"Soleil à la station : lever {lv:%H:%M}, coucher {cc:%H:%M} (heure locale). "
+                                       f"En ce moment : {e.get('periode')}. Les bandes cochées sont parcourues "
+                                       "dans l'ordre, de la plus basse à la plus haute.")
+            if p and e.get("auto") and e.get("mode") != "propagation":
                 quand = dt.datetime.fromisoformat(p["quand"])
                 jour = "" if quand.date() == dt.date.today() else " (demain)"
                 texte += f"   ·   prochain : {p['debut']}{jour} → {p['bande']}"
@@ -493,6 +722,10 @@ def fenetre():
             txt.config(state="disabled")
         if e and var_auto.get() != e.get("auto", var_auto.get()) and not vieux:
             var_auto.set(e["auto"])
+        mode_cfg = lire_config()["mode"]
+        if var_mode.get() != mode_cfg:
+            var_mode.set(mode_cfg)
+            montrer_mode()
         afficher_calage()
         racine.after(1000, rafraichir)
 
