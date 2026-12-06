@@ -12,8 +12,8 @@ Trois modes :
   - planifié : le planning est en heure locale ; chaque créneau dure jusqu'au début du
     suivant, le dernier de la journée se prolonge jusqu'au premier du lendemain ;
   - auto (propagation) : une liste de bandes pour la nuit et une pour le jour (lever et
-    coucher du soleil calculés pour la station) ; le poste reste sur une bande 15 min si
-    WSJT-X n'y décode rien, 1 h sinon, puis passe à la suivante de la liste ;
+    coucher du soleil calculés pour la station) ; le poste quitte une bande après N cycles
+    WSPR (2 par défaut) où WSJT-X n'a rien décodé, après 1 h sinon, pour la suivante de la liste ;
   - rotation : les bandes cochées sont parcourues tour à tour, en changeant de bande
     tous les N cycles WSPR (un cycle = 2 min), sans tenir compte des décodages.
 """
@@ -62,7 +62,7 @@ DEFAUT = {
     "mode": "planifie",                     # « planifie » ou « propagation »
     "nuit": ["80m", "60m", "40m"],
     "jour": ["40m", "30m", "20m", "17m", "15m", "12m", "10m"],
-    "vide_min": 15,                         # rien décodé pendant ce temps : bande suivante
+    "vide_cycles": 2,                       # cycles WSPR (2 min) sans décodage : bande suivante
     "max_min": 60,                          # durée maximale sur une bande qui décode
     "rotation": ["40m", "30m", "20m"],      # mode rotation : bandes parcourues tour à tour
     "cycles": 5,                            # cycles WSPR (2 min) sur chaque bande
@@ -98,12 +98,16 @@ def lire_config():
     for periode in ("nuit", "jour", "rotation"):
         liste = [b for b in BANDES if b in (cfg[periode] or [])]   # toujours dans l'ordre des fréquences
         cfg[periode] = liste or list(DEFAUT[periode])
-    for k in ("vide_min", "max_min"):
-        try:
-            cfg[k] = max(4, int(cfg[k]))
-        except (TypeError, ValueError):
-            cfg[k] = DEFAUT[k]
-    cfg["max_min"] = max(cfg["max_min"], cfg["vide_min"])
+    cfg.pop("vide_min", None)               # ancien réglage en minutes, remplacé par vide_cycles
+    try:
+        cfg["vide_cycles"] = min(30, max(1, int(cfg["vide_cycles"])))
+    except (TypeError, ValueError):
+        cfg["vide_cycles"] = DEFAUT["vide_cycles"]
+    try:
+        cfg["max_min"] = max(4, int(cfg["max_min"]))
+    except (TypeError, ValueError):
+        cfg["max_min"] = DEFAUT["max_min"]
+    cfg["max_min"] = max(cfg["max_min"], 2 * cfg["vide_cycles"])
     try:
         cfg["cycles"] = min(360, max(1, int(cfg["cycles"])))
     except (TypeError, ValueError):
@@ -240,6 +244,27 @@ def fin_de_cycle(t):
     return t.minute % 2 == 1 and t.second >= 55
 
 
+def premier_cycle(t):
+    """Début du premier cycle WSPR entier (minute paire, seconde 00) à partir de t."""
+    d = t.replace(second=0, microsecond=0)
+    if d < t:
+        d += dt.timedelta(minutes=1)
+    if d.minute % 2:
+        d += dt.timedelta(minutes=1)
+    return d
+
+
+def cycles_analyses(depuis, t):
+    """Cycles WSPR entiers écoutés depuis l'arrivée sur la bande et déjà décodés par WSJT-X
+    à l'instant t : ceux qui sont finis avant le cycle en cours (WSJT-X écrit ses décodages
+    quelques secondes après la fin du cycle, donc après la fenêtre de changement de la
+    seconde 55)."""
+    debut_en_cours = t.replace(second=0, microsecond=0)
+    if debut_en_cours.minute % 2:
+        debut_en_cours -= dt.timedelta(minutes=1)
+    return max(0, int((debut_en_cours - premier_cycle(depuis)).total_seconds() // 120))
+
+
 def moment_changement(t):
     """Premier instant, à partir de t, où le service peut changer de bande (fin de cycle WSPR)."""
     t = t.replace(microsecond=0)
@@ -272,7 +297,8 @@ def service():
     manuel_vu = None
     auto_avant = None
     freq, erreur, dernier_poll = None, None, 0
-    prop = None              # mode propagation : {"periode", "bande", "depuis" (UTC), "n"}
+    prop = None              # mode propagation : {"periode", "bande", "depuis" (UTC), "n" décodages,
+                             #                    "c" cycles entiers déjà décodés}
     rot = None               # mode rotation : {"bande", "depuis" (UTC), "n" cycles faits, "vu"}
     dernier_compte = 0
 
@@ -322,11 +348,11 @@ def service():
             if prop is None or prop["periode"] != periode or prop["bande"] not in liste:
                 # début du mode, passage jour/nuit ou liste modifiée
                 b = actuelle if actuelle in liste else liste[0]
-                prop = {"periode": periode, "bande": b, "depuis": None, "n": 0}
+                prop = {"periode": periode, "bande": b, "depuis": None, "n": 0, "c": 0}
                 note(f"Mode auto, {periode} : bandes {' '.join(liste)}, départ sur {b}")
             elif prop["depuis"] and actuelle and actuelle != prop["bande"]:
                 # bande changée à la main (poste ATS Mini, WSJT-X) : on la suit
-                prop.update(bande=actuelle, depuis=maintenant_utc, n=0)
+                prop.update(bande=actuelle, depuis=maintenant_utc, n=0, c=0)
                 note(f"Bande changée à la main : {actuelle}, suivie par le mode auto")
 
             if prop["depuis"] is None:
@@ -348,20 +374,23 @@ def service():
             else:
                 if time.monotonic() - dernier_compte > 30 or fin_de_cycle(now):
                     dernier_compte = time.monotonic()
-                    prop["n"] = decodages(prop["bande"], prop["depuis"])
+                    # décodages des cycles entiers seulement (un cycle entamé avant l'arrivée ne compte pas)
+                    prop["n"] = decodages(prop["bande"], premier_cycle(prop["depuis"]))
+                prop["c"] = cycles_analyses(prop["depuis"], maintenant_utc)
                 duree = (maintenant_utc - prop["depuis"]).total_seconds() / 60
-                if fin_de_cycle(now) and (duree >= cfg["max_min"] or (duree >= cfg["vide_min"] and prop["n"] == 0)):
+                if fin_de_cycle(now) and (duree >= cfg["max_min"]
+                                          or (prop["c"] >= cfg["vide_cycles"] and prop["n"] == 0)):
                     suivante = liste[(liste.index(prop["bande"]) + 1) % len(liste)]
-                    raison = (f"rien décodé en {cfg['vide_min']} min" if prop["n"] == 0
+                    raison = (f"rien décodé en {prop['c']} cycle{'s' if prop['c'] > 1 else ''}" if prop["n"] == 0
                               else f"{prop['n']} décodages en {cfg['max_min']} min")
                     if suivante == prop["bande"]:
-                        prop.update(depuis=maintenant_utc, n=0)
+                        prop.update(depuis=maintenant_utc, n=0, c=0)
                     else:
                         try:
                             regler_bande(suivante)
                             freq = BANDES[suivante][0]
                             note(f"{prop['bande']} : {raison} → {suivante} ({freq / 1000:.1f} kHz)")
-                            prop.update(bande=suivante, depuis=maintenant_utc, n=0)
+                            prop.update(bande=suivante, depuis=maintenant_utc, n=0, c=0)
                             erreur = None
                         except Exception as e:  # noqa: BLE001
                             erreur = f"passage sur {suivante} : {e}"
@@ -446,7 +475,7 @@ def service():
             "lever": lever.isoformat(timespec="minutes"),
             "coucher": coucher.isoformat(timespec="minutes"),
             "prop": dict(prop, depuis=prop["depuis"].isoformat(timespec="seconds") if prop["depuis"] else None,
-                         vide_min=cfg["vide_min"], max_min=cfg["max_min"]) if prop else None,
+                         vide_cycles=cfg["vide_cycles"], max_min=cfg["max_min"]) if prop else None,
             "rot": dict(rot, depuis=rot["depuis"].isoformat(timespec="seconds") if rot["depuis"] else None,
                         cycles=cfg["cycles"]) if rot else None,
             "creneau": actif,
@@ -628,7 +657,7 @@ def fenetre():
                 row=r, column=i + 1, sticky="w", padx=1)
     ligne_durees = ttk.Frame(cadre_prop)
     ligne_durees.grid(row=3, column=0, columnspan=len(BANDES) + 1, sticky="w", pady=(6, 0))
-    var_vide = tk.StringVar(value=str(cfg0["vide_min"]))
+    var_vide = tk.StringVar(value=str(cfg0["vide_cycles"]))
     var_max = tk.StringVar(value=str(cfg0["max_min"]))
 
     def enregistrer_durees(*_):
@@ -637,13 +666,15 @@ def fenetre():
         except ValueError:
             return
         cfg = lire_config()
-        cfg["vide_min"], cfg["max_min"] = vide, mx
+        if not 1 <= vide <= 30:
+            return
+        cfg["vide_cycles"], cfg["max_min"] = vide, mx
         ecrire_json(CONFIG, cfg)
 
     ttk.Label(ligne_durees, text="Bande suivante après").pack(side="left")
-    ttk.Spinbox(ligne_durees, from_=4, to=120, increment=1, width=4, textvariable=var_vide,
+    ttk.Spinbox(ligne_durees, from_=1, to=30, increment=1, width=4, textvariable=var_vide,
                 command=enregistrer_durees).pack(side="left", padx=4)
-    ttk.Label(ligne_durees, text="min sans décodage, sinon après").pack(side="left")
+    ttk.Label(ligne_durees, text="cycles WSPR (2 min) sans décodage, sinon après").pack(side="left")
     ttk.Spinbox(ligne_durees, from_=10, to=240, increment=5, width=4, textvariable=var_max,
                 command=enregistrer_durees).pack(side="left", padx=4)
     ttk.Label(ligne_durees, text="min").pack(side="left")
@@ -803,7 +834,8 @@ def fenetre():
             if pr["n"]:
                 cible = depuis + dt.timedelta(minutes=pr["max_min"])
             else:
-                cible = max(now, depuis + dt.timedelta(minutes=pr["vide_min"]))
+                # N cycles entiers décodés : changement à la fin du cycle suivant
+                cible = max(now, premier_cycle(depuis) + dt.timedelta(minutes=2 * pr["vide_cycles"], seconds=115))
                 suffixe = " si toujours rien"
             vers = liste[(liste.index(pr["bande"]) + 1) % len(liste)] if pr["bande"] in liste else liste[0]
             # passage jour / nuit avant l'échéance ?
@@ -867,8 +899,9 @@ def fenetre():
             elif e.get("mode") == "propagation":
                 if pr and pr.get("depuis"):
                     depuis = dt.datetime.fromisoformat(pr["depuis"]).astimezone()
+                    c = pr.get("c", 0)
                     texte = (f"Mode auto ({e.get('periode')}) : {pr['bande']} depuis {depuis:%H:%M}, "
-                             f"{pr['n']} décodage{'s' if pr['n'] > 1 else ''}")
+                             f"{c} cycle{'s' if c > 1 else ''}, {pr['n']} décodage{'s' if pr['n'] > 1 else ''}")
                 else:
                     texte = f"Mode auto ({e.get('periode')}) : mise en route"
             elif e.get("mode") == "rotation":

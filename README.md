@@ -42,9 +42,12 @@ Trois modes, au choix dans la fenêtre :
 - **mode auto (propagation)** : une liste de bandes pour la nuit (par défaut 80, 60 et
   40 m) et une pour le jour (40, 30, 20, 17, 15, 12 et 10 m). Le jour va du lever au
   coucher du soleil, calculés pour la station (`STATION`, latitude et longitude, à
-  adapter dans `bandes_wspr.py`). Le poste reste 15 min sur une bande si WSJT-X n'y
-  décode rien (lu dans `ALL_WSPR.TXT`), 1 h sinon, puis passe à la suivante. Les deux
-  durées se règlent dans la fenêtre. Une bande changée à la main est suivie ;
+  adapter dans `bandes_wspr.py`). Le poste passe à la bande suivante après N cycles
+  WSPR entiers où WSJT-X n'a rien décodé (lu dans `ALL_WSPR.TXT` ; par défaut 2 cycles),
+  après 1 h sinon. WSJT-X écrit ses décodages quelques secondes après la fin d'un cycle :
+  le changement se fait donc à la fin du cycle suivant (6 min environ sur une bande muette
+  avec 2 cycles). Le nombre de cycles et la durée maximale se règlent dans la fenêtre.
+  Une bande changée à la main est suivie ;
 - **mode rotation** : les bandes cochées (par défaut 40, 30 et 20 m) sont parcourues
   tour à tour, de la plus basse à la plus haute, en changeant de bande tous les N cycles
   WSPR (un cycle = 2 min ; par défaut 5 cycles, soit 10 min), sans tenir compte des
