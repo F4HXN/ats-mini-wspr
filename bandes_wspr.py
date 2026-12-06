@@ -230,6 +230,9 @@ def lire_frequence():
     return int(float(rig("f")))
 
 
+TOLERANCE_HZ = 20   # le relais du calage convertit la fréquence avec la correction : arrondi de quelques Hz
+
+
 def regler_bande(bande):
     freq = BANDES[bande][0]
     r = rig(f"F {freq}")
@@ -237,9 +240,12 @@ def regler_bande(bande):
         raise RuntimeError(f"réglage fréquence refusé ({r})")
     r = rig("M USB 0")
     if r != "RPRT 0":
-        raise RuntimeError(f"réglage du mode USB refusé ({r})")
+        time.sleep(1)                       # réponse vide : relais occupé ou relancé, on réessaie une fois
+        r = rig("M USB 0")
+        if r != "RPRT 0":
+            raise RuntimeError(f"réglage du mode USB refusé ({r})")
     lue = lire_frequence()
-    if lue != freq:
+    if lue is None or abs(lue - freq) > TOLERANCE_HZ:
         raise RuntimeError(f"le poste indique {lue} Hz au lieu de {freq} Hz")
     return freq
 
@@ -466,7 +472,7 @@ def service():
 
         if cfg["auto"] and cfg["mode"] == "planifie" and actif and cle != applique and freq is not None:
             voulu = BANDES[actif["bande"]][0]
-            if freq == voulu:
+            if abs(freq - voulu) <= TOLERANCE_HZ:
                 applique = cle                       # déjà sur la bonne fréquence
             elif fin_de_cycle(now):
                 try:
