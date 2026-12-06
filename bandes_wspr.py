@@ -15,7 +15,8 @@ Trois modes :
     coucher du soleil calculés pour la station) ; le poste quitte une bande après N cycles
     WSPR (2 par défaut) où WSJT-X n'a rien décodé, après 1 h sinon, pour la suivante de la liste ;
   - rotation : les bandes cochées sont parcourues tour à tour, en changeant de bande
-    tous les N cycles WSPR (un cycle = 2 min), sans tenir compte des décodages.
+    tous les N cycles WSPR (un cycle = 2 min) ; une bande muette (aucun décodage en X cycles
+    entiers, X < N, 0 = jamais) est quittée plus tôt.
 """
 
 import datetime as dt
@@ -66,6 +67,7 @@ DEFAUT = {
     "max_min": 60,                          # durée maximale sur une bande qui décode
     "rotation": ["40m", "30m", "20m"],      # mode rotation : bandes parcourues tour à tour
     "cycles": 5,                            # cycles WSPR (2 min) sur chaque bande
+    "rot_vide": 2,                          # rotation : bande muette quittée après X cycles (0 = jamais)
 }
 
 
@@ -112,6 +114,10 @@ def lire_config():
         cfg["cycles"] = min(360, max(1, int(cfg["cycles"])))
     except (TypeError, ValueError):
         cfg["cycles"] = DEFAUT["cycles"]
+    try:
+        cfg["rot_vide"] = min(359, max(0, int(cfg["rot_vide"])))
+    except (TypeError, ValueError):
+        cfg["rot_vide"] = DEFAUT["rot_vide"]
     return cfg
 
 
@@ -299,7 +305,8 @@ def service():
     freq, erreur, dernier_poll = None, None, 0
     prop = None              # mode propagation : {"periode", "bande", "depuis" (UTC), "n" décodages,
                              #                    "c" cycles entiers déjà décodés}
-    rot = None               # mode rotation : {"bande", "depuis" (UTC), "n" cycles faits, "vu"}
+    rot = None               # mode rotation : {"bande", "depuis" (UTC), "n" cycles faits, "vu",
+                             #                  "d" décodages, "a" cycles entiers déjà décodés}
     dernier_compte = 0
 
     while True:
@@ -403,11 +410,11 @@ def service():
             if rot is None or rot["bande"] not in liste:
                 # début du mode ou liste modifiée
                 b = actuelle if actuelle in liste else liste[0]
-                rot = {"bande": b, "depuis": None, "n": 0, "vu": None}
+                rot = {"bande": b, "depuis": None, "n": 0, "vu": None, "d": 0, "a": 0}
                 note(f"Mode rotation : bandes {' '.join(liste)}, {cfg['cycles']} cycles par bande, départ sur {b}")
             elif rot["depuis"] and actuelle and actuelle != rot["bande"]:
                 # bande changée à la main (poste ATS Mini, WSJT-X) : on la suit
-                rot.update(bande=actuelle, depuis=maintenant_utc, n=0)
+                rot.update(bande=actuelle, depuis=maintenant_utc, n=0, d=0, a=0)
                 note(f"Bande changée à la main : {actuelle}, suivie par la rotation")
 
             if rot["depuis"] is None:
@@ -426,27 +433,36 @@ def service():
                         time.sleep(5)
                 else:
                     attente = rot["bande"]
-            elif (fin_de_cycle(now) and rot["vu"] != f"{now:%H:%M}"
-                  and (maintenant_utc - rot["depuis"]).total_seconds() > 60):
-                # un cycle WSPR de plus sur la bande (compté une fois, en fin de cycle)
-                rot["vu"] = f"{now:%H:%M}"
-                rot["n"] += 1
-                if rot["n"] >= cfg["cycles"]:
-                    suivante = liste[(liste.index(rot["bande"]) + 1) % len(liste)]
-                    if suivante == rot["bande"]:
-                        rot["n"] = 0
-                    else:
-                        try:
-                            regler_bande(suivante)
-                            freq = BANDES[suivante][0]
-                            note(f"{rot['bande']} : {rot['n']} cycles faits → {suivante} ({freq / 1000:.1f} kHz)")
-                            rot.update(bande=suivante, depuis=maintenant_utc, n=0)
-                            erreur = None
-                        except Exception as e:  # noqa: BLE001
-                            erreur = f"passage sur {suivante} : {e}"
-                            note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
-                            rot["n"] -= 1
-                            time.sleep(5)
+            else:
+                if time.monotonic() - dernier_compte > 30 or fin_de_cycle(now):
+                    dernier_compte = time.monotonic()
+                    rot["d"] = decodages(rot["bande"], premier_cycle(rot["depuis"]))
+                rot["a"] = cycles_analyses(rot["depuis"], maintenant_utc)
+                if (fin_de_cycle(now) and rot["vu"] != f"{now:%H:%M}"
+                        and (maintenant_utc - rot["depuis"]).total_seconds() > 60):
+                    # un cycle WSPR de plus sur la bande (compté une fois, en fin de cycle)
+                    rot["vu"] = f"{now:%H:%M}"
+                    rot["n"] += 1
+                    muette = (0 < cfg["rot_vide"] < cfg["cycles"] and rot["a"] >= cfg["rot_vide"]
+                              and rot["d"] == 0)
+                    if rot["n"] >= cfg["cycles"] or muette:
+                        suivante = liste[(liste.index(rot["bande"]) + 1) % len(liste)]
+                        raison = (f"rien décodé en {rot['a']} cycle{'s' if rot['a'] > 1 else ''}"
+                                  if muette and rot["n"] < cfg["cycles"] else f"{rot['n']} cycles faits")
+                        if suivante == rot["bande"]:
+                            rot["n"] = 0
+                        else:
+                            try:
+                                regler_bande(suivante)
+                                freq = BANDES[suivante][0]
+                                note(f"{rot['bande']} : {raison} → {suivante} ({freq / 1000:.1f} kHz)")
+                                rot.update(bande=suivante, depuis=maintenant_utc, n=0, d=0, a=0)
+                                erreur = None
+                            except Exception as e:  # noqa: BLE001
+                                erreur = f"passage sur {suivante} : {e}"
+                                note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
+                                rot["n"] -= 1
+                                time.sleep(5)
 
         if cfg["auto"] and cfg["mode"] == "planifie" and actif and cle != applique and freq is not None:
             voulu = BANDES[actif["bande"]][0]
@@ -477,7 +493,7 @@ def service():
             "prop": dict(prop, depuis=prop["depuis"].isoformat(timespec="seconds") if prop["depuis"] else None,
                          vide_cycles=cfg["vide_cycles"], max_min=cfg["max_min"]) if prop else None,
             "rot": dict(rot, depuis=rot["depuis"].isoformat(timespec="seconds") if rot["depuis"] else None,
-                        cycles=cfg["cycles"]) if rot else None,
+                        cycles=cfg["cycles"], rot_vide=cfg["rot_vide"]) if rot else None,
             "creneau": actif,
             "prochain": dict(prochain, quand=t_prochain.isoformat(timespec="minutes")) if prochain else None,
             "attente": attente,
@@ -722,10 +738,44 @@ def fenetre():
                 command=enregistrer_cycles).pack(side="left", padx=4)
     lbl_cycles.pack(side="left")
     var_cycles.trace_add("write", enregistrer_cycles)
+    ligne_muette = ttk.Frame(cadre_rot)
+    ligne_muette.grid(row=2, column=0, columnspan=len(BANDES), sticky="w", pady=(4, 0))
+    var_rot_vide = tk.StringVar(value=str(cfg0["rot_vide"]))
+    lbl_muette = ttk.Label(ligne_muette, text="")
+
+    def enregistrer_rot_vide(*_):
+        try:
+            x = int(var_rot_vide.get())
+        except ValueError:
+            return
+        cfg = lire_config()
+        if not 0 <= x <= 359:
+            return
+        try:
+            n = int(var_cycles.get())           # valeur de la case, peut-être pas encore enregistrée
+        except ValueError:
+            n = cfg["cycles"]
+        if x == 0:
+            info = "(0 = jamais)"
+        elif x >= n:
+            info = f"(sans effet : doit être inférieur aux {n} cycles ci-dessus)"
+        else:
+            info = "(cycles entiers, changement à la fin du cycle suivant ; 0 = jamais)"
+        lbl_muette.config(text=f"cycles WSPR sans aucun décodage  {info}")
+        cfg["rot_vide"] = x
+        ecrire_json(CONFIG, cfg)
+
+    ttk.Label(ligne_muette, text="Bande muette : suivante dès").pack(side="left")
+    ttk.Spinbox(ligne_muette, from_=0, to=359, increment=1, width=4, textvariable=var_rot_vide,
+                command=enregistrer_rot_vide).pack(side="left", padx=4)
+    lbl_muette.pack(side="left")
+    var_rot_vide.trace_add("write", enregistrer_rot_vide)
+    var_cycles.trace_add("write", enregistrer_rot_vide)
     enregistrer_cycles()
+    enregistrer_rot_vide()
     ttk.Label(cadre_rot, text="Les bandes cochées sont parcourues dans l'ordre, de la plus basse à la plus haute, "
                               "le changement se faisant en fin de cycle WSPR.").grid(
-        row=2, column=0, columnspan=len(BANDES), sticky="w", pady=(4, 0))
+        row=3, column=0, columnspan=len(BANDES), sticky="w", pady=(4, 0))
 
     # --- planning
     cadre_plan = ttk.LabelFrame(zone_mode, text="Planning (heure locale)", padding=8)
@@ -864,6 +914,12 @@ def fenetre():
             # premier fin de cycle compté : plus d'une minute après l'arrivée sur la bande
             prochaine = moment_changement(max(now, depuis + dt.timedelta(seconds=61)))
             cible = prochaine + dt.timedelta(minutes=2 * (max(1, r["cycles"] - r["n"]) - 1))
+            x = r.get("rot_vide", 0)
+            if 0 < x < r["cycles"] and not r.get("d"):
+                # bande muette : quittée à la fin du cycle qui suit les X cycles entiers sans décodage
+                muette = max(now, premier_cycle(depuis) + dt.timedelta(minutes=2 * x, seconds=115))
+                if muette < cible:
+                    cible, suffixe = muette, " si toujours rien"
         else:
             p = e.get("prochain")
             if not p:
@@ -908,8 +964,10 @@ def fenetre():
                 r = e.get("rot")
                 if r and r.get("depuis"):
                     depuis = dt.datetime.fromisoformat(r["depuis"]).astimezone()
+                    d = r.get("d", 0)
                     texte = (f"Mode rotation : {r['bande']} depuis {depuis:%H:%M}, "
-                             f"{r['n']} cycle{'s' if r['n'] > 1 else ''} sur {r['cycles']}")
+                             f"{r['n']} cycle{'s' if r['n'] > 1 else ''} sur {r['cycles']}, "
+                             f"{d} décodage{'s' if d > 1 else ''}")
                 else:
                     texte = "Mode rotation : mise en route"
             else:

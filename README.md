@@ -50,8 +50,10 @@ Trois modes, au choix dans la fenêtre :
   Une bande changée à la main est suivie ;
 - **mode rotation** : les bandes cochées (par défaut 40, 30 et 20 m) sont parcourues
   tour à tour, de la plus basse à la plus haute, en changeant de bande tous les N cycles
-  WSPR (un cycle = 2 min ; par défaut 5 cycles, soit 10 min), sans tenir compte des
-  décodages ni du jour et de la nuit. Une bande changée à la main est suivie ;
+  WSPR (un cycle = 2 min ; par défaut 5 cycles, soit 10 min), sans tenir compte du jour
+  et de la nuit. Une bande muette est quittée plus tôt : après X cycles entiers sans
+  aucun décodage (par défaut 2, X inférieur au nombre de cycles par bande, 0 = jamais),
+  à la fin du cycle suivant comme en mode auto. Une bande changée à la main est suivie ;
 
 Dans tous les modes :
 
