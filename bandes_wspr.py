@@ -8,12 +8,14 @@ Le poste est piloté par rigctld (service « rigctld-ats », 127.0.0.1:4532), pa
 WSJT-X réglé sur « Hamlib NET rigctl ». Les changements automatiques se font juste avant
 un nouveau cycle WSPR (fin de minute impaire) pour ne jamais couper une réception.
 
-Deux modes :
+Trois modes :
   - planifié : le planning est en heure locale ; chaque créneau dure jusqu'au début du
     suivant, le dernier de la journée se prolonge jusqu'au premier du lendemain ;
   - auto (propagation) : une liste de bandes pour la nuit et une pour le jour (lever et
     coucher du soleil calculés pour la station) ; le poste reste sur une bande 15 min si
-    WSJT-X n'y décode rien, 1 h sinon, puis passe à la suivante de la liste.
+    WSJT-X n'y décode rien, 1 h sinon, puis passe à la suivante de la liste ;
+  - rotation : les bandes cochées sont parcourues tour à tour, en changeant de bande
+    tous les N cycles WSPR (un cycle = 2 min), sans tenir compte des décodages.
 """
 
 import datetime as dt
@@ -62,6 +64,8 @@ DEFAUT = {
     "jour": ["40m", "30m", "20m", "17m", "15m", "12m", "10m"],
     "vide_min": 15,                         # rien décodé pendant ce temps : bande suivante
     "max_min": 60,                          # durée maximale sur une bande qui décode
+    "rotation": ["40m", "30m", "20m"],      # mode rotation : bandes parcourues tour à tour
+    "cycles": 5,                            # cycles WSPR (2 min) sur chaque bande
 }
 
 
@@ -89,9 +93,9 @@ def lire_config():
     cfg["creneaux"] = sorted(
         (c for c in cfg["creneaux"] if c.get("bande") in BANDES and _heure_ok(c.get("debut"))),
         key=lambda c: minutes(c["debut"]))
-    if cfg["mode"] not in ("planifie", "propagation"):
+    if cfg["mode"] not in ("planifie", "propagation", "rotation"):
         cfg["mode"] = "planifie"
-    for periode in ("nuit", "jour"):
+    for periode in ("nuit", "jour", "rotation"):
         liste = [b for b in BANDES if b in (cfg[periode] or [])]   # toujours dans l'ordre des fréquences
         cfg[periode] = liste or list(DEFAUT[periode])
     for k in ("vide_min", "max_min"):
@@ -100,7 +104,14 @@ def lire_config():
         except (TypeError, ValueError):
             cfg[k] = DEFAUT[k]
     cfg["max_min"] = max(cfg["max_min"], cfg["vide_min"])
+    try:
+        cfg["cycles"] = min(360, max(1, int(cfg["cycles"])))
+    except (TypeError, ValueError):
+        cfg["cycles"] = DEFAUT["cycles"]
     return cfg
+
+
+MODES = {"planifie": "planifié", "propagation": "auto (propagation)", "rotation": "rotation"}
 
 
 def soleil(jour):
@@ -262,6 +273,7 @@ def service():
     auto_avant = None
     freq, erreur, dernier_poll = None, None, 0
     prop = None              # mode propagation : {"periode", "bande", "depuis" (UTC), "n"}
+    rot = None               # mode rotation : {"bande", "depuis" (UTC), "n" cycles faits, "vu"}
     dernier_compte = 0
 
     while True:
@@ -275,8 +287,8 @@ def service():
                 if cfg["auto"] != auto_avant[0]:
                     note("Changement automatique " + ("repris" if cfg["auto"] else "mis en pause"))
                 if cfg["mode"] != auto_avant[1]:
-                    note("Mode " + ("auto (propagation)" if cfg["mode"] == "propagation" else "planifié"))
-            applique, prop, auto_avant = None, None, (cfg["auto"], cfg["mode"])
+                    note("Mode " + MODES[cfg["mode"]])
+            applique, prop, rot, auto_avant = None, None, None, (cfg["auto"], cfg["mode"])
 
         # Passage manuel demandé par la fenêtre : appliqué tout de suite.
         if cfg["manuel_n"] != manuel_vu:
@@ -356,6 +368,57 @@ def service():
                             note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
                             time.sleep(5)
 
+        if cfg["auto"] and cfg["mode"] == "rotation" and freq is not None:
+            liste = cfg["rotation"]
+            actuelle = bande_de(freq)
+            if rot is None or rot["bande"] not in liste:
+                # début du mode ou liste modifiée
+                b = actuelle if actuelle in liste else liste[0]
+                rot = {"bande": b, "depuis": None, "n": 0, "vu": None}
+                note(f"Mode rotation : bandes {' '.join(liste)}, {cfg['cycles']} cycles par bande, départ sur {b}")
+            elif rot["depuis"] and actuelle and actuelle != rot["bande"]:
+                # bande changée à la main (poste ATS Mini, WSJT-X) : on la suit
+                rot.update(bande=actuelle, depuis=maintenant_utc, n=0)
+                note(f"Bande changée à la main : {actuelle}, suivie par la rotation")
+
+            if rot["depuis"] is None:
+                if actuelle == rot["bande"]:
+                    rot["depuis"] = maintenant_utc
+                elif fin_de_cycle(now):
+                    try:
+                        regler_bande(rot["bande"])
+                        freq = BANDES[rot["bande"]][0]
+                        rot["depuis"] = maintenant_utc
+                        note(f"Mode rotation : passage sur {rot['bande']} ({freq / 1000:.1f} kHz)")
+                        erreur = None
+                    except Exception as e:  # noqa: BLE001
+                        erreur = f"passage sur {rot['bande']} : {e}"
+                        note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
+                        time.sleep(5)
+                else:
+                    attente = rot["bande"]
+            elif (fin_de_cycle(now) and rot["vu"] != f"{now:%H:%M}"
+                  and (maintenant_utc - rot["depuis"]).total_seconds() > 60):
+                # un cycle WSPR de plus sur la bande (compté une fois, en fin de cycle)
+                rot["vu"] = f"{now:%H:%M}"
+                rot["n"] += 1
+                if rot["n"] >= cfg["cycles"]:
+                    suivante = liste[(liste.index(rot["bande"]) + 1) % len(liste)]
+                    if suivante == rot["bande"]:
+                        rot["n"] = 0
+                    else:
+                        try:
+                            regler_bande(suivante)
+                            freq = BANDES[suivante][0]
+                            note(f"{rot['bande']} : {rot['n']} cycles faits → {suivante} ({freq / 1000:.1f} kHz)")
+                            rot.update(bande=suivante, depuis=maintenant_utc, n=0)
+                            erreur = None
+                        except Exception as e:  # noqa: BLE001
+                            erreur = f"passage sur {suivante} : {e}"
+                            note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
+                            rot["n"] -= 1
+                            time.sleep(5)
+
         if cfg["auto"] and cfg["mode"] == "planifie" and actif and cle != applique and freq is not None:
             voulu = BANDES[actif["bande"]][0]
             if freq == voulu:
@@ -384,6 +447,8 @@ def service():
             "coucher": coucher.isoformat(timespec="minutes"),
             "prop": dict(prop, depuis=prop["depuis"].isoformat(timespec="seconds") if prop["depuis"] else None,
                          vide_min=cfg["vide_min"], max_min=cfg["max_min"]) if prop else None,
+            "rot": dict(rot, depuis=rot["depuis"].isoformat(timespec="seconds") if rot["depuis"] else None,
+                        cycles=cfg["cycles"]) if rot else None,
             "creneau": actif,
             "prochain": dict(prochain, quand=t_prochain.isoformat(timespec="minutes")) if prochain else None,
             "attente": attente,
@@ -516,6 +581,8 @@ def fenetre():
                     command=changer_mode).pack(side="left", padx=(10, 0))
     ttk.Radiobutton(ligne_auto, text="mode auto (propagation)", value="propagation", variable=var_mode,
                     command=changer_mode).pack(side="left", padx=(10, 0))
+    ttk.Radiobutton(ligne_auto, text="mode rotation", value="rotation", variable=var_mode,
+                    command=changer_mode).pack(side="left", padx=(10, 0))
 
     # --- passage manuel
     cadre_man = ttk.LabelFrame(principal, text="Passer maintenant sur (met l'automatique en pause)", padding=8)
@@ -583,16 +650,60 @@ def fenetre():
     var_vide.trace_add("write", enregistrer_durees)
     var_max.trace_add("write", enregistrer_durees)
 
+    # --- mode rotation
+    cadre_rot = ttk.LabelFrame(zone_mode, text="Mode rotation : bandes parcourues tour à tour", padding=8)
+    vars_rot = {}
+
+    def enregistrer_rotation():
+        cfg = lire_config()
+        choix = [b for b in BANDES if vars_rot[b].get()]
+        if not choix:
+            messagebox.showerror("Bandes WSPR", "Il faut au moins une bande pour la rotation.")
+            vars_rot[cfg["rotation"][0]].set(True)
+            return
+        cfg["rotation"] = choix
+        ecrire_json(CONFIG, cfg)
+
+    for i, b in enumerate(BANDES):
+        v = tk.BooleanVar(value=b in cfg0["rotation"])
+        vars_rot[b] = v
+        ttk.Checkbutton(cadre_rot, text=b, variable=v, command=enregistrer_rotation).grid(
+            row=0, column=i, sticky="w", padx=1)
+    ligne_cycles = ttk.Frame(cadre_rot)
+    ligne_cycles.grid(row=1, column=0, columnspan=len(BANDES), sticky="w", pady=(6, 0))
+    var_cycles = tk.StringVar(value=str(cfg0["cycles"]))
+    lbl_cycles = ttk.Label(ligne_cycles, text="")
+
+    def enregistrer_cycles(*_):
+        try:
+            n = int(var_cycles.get())
+        except ValueError:
+            return
+        if not 1 <= n <= 360:
+            return
+        lbl_cycles.config(text=f"cycles WSPR (soit {duree_texte(n * 120).replace(' 00 s', '')} par bande)")
+        cfg = lire_config()
+        cfg["cycles"] = n
+        ecrire_json(CONFIG, cfg)
+
+    ttk.Label(ligne_cycles, text="Bande suivante après").pack(side="left")
+    ttk.Spinbox(ligne_cycles, from_=1, to=360, increment=1, width=4, textvariable=var_cycles,
+                command=enregistrer_cycles).pack(side="left", padx=4)
+    lbl_cycles.pack(side="left")
+    var_cycles.trace_add("write", enregistrer_cycles)
+    enregistrer_cycles()
+    ttk.Label(cadre_rot, text="Les bandes cochées sont parcourues dans l'ordre, de la plus basse à la plus haute, "
+                              "le changement se faisant en fin de cycle WSPR.").grid(
+        row=2, column=0, columnspan=len(BANDES), sticky="w", pady=(4, 0))
+
     # --- planning
     cadre_plan = ttk.LabelFrame(zone_mode, text="Planning (heure locale)", padding=8)
 
     def montrer_mode():
-        if var_mode.get() == "propagation":
-            cadre_plan.pack_forget()
-            cadre_prop.pack(fill="x", pady=(8, 0))
-        else:
-            cadre_prop.pack_forget()
-            cadre_plan.pack(fill="x", pady=(8, 0))
+        cadres = {"propagation": cadre_prop, "rotation": cadre_rot, "planifie": cadre_plan}
+        for cadre in cadres.values():
+            cadre.pack_forget()
+        cadres.get(var_mode.get(), cadre_plan).pack(fill="x", pady=(8, 0))
     lignes_cadre = ttk.Frame(cadre_plan)
     lignes_cadre.pack(fill="x")
     lignes = []
@@ -709,6 +820,18 @@ def fenetre():
                 suffixe = f" ({quoi})"
             if vers == pr["bande"]:
                 return ""
+        elif e.get("mode") == "rotation":
+            r = e.get("rot")
+            if not (r and r.get("depuis")):
+                return ""
+            liste = lire_config()["rotation"]
+            vers = liste[(liste.index(r["bande"]) + 1) % len(liste)] if r["bande"] in liste else liste[0]
+            if vers == r["bande"]:
+                return ""
+            depuis = dt.datetime.fromisoformat(r["depuis"]).astimezone()
+            # premier fin de cycle compté : plus d'une minute après l'arrivée sur la bande
+            prochaine = moment_changement(max(now, depuis + dt.timedelta(seconds=61)))
+            cible = prochaine + dt.timedelta(minutes=2 * (max(1, r["cycles"] - r["n"]) - 1))
         else:
             p = e.get("prochain")
             if not p:
@@ -748,6 +871,14 @@ def fenetre():
                              f"{pr['n']} décodage{'s' if pr['n'] > 1 else ''}")
                 else:
                     texte = f"Mode auto ({e.get('periode')}) : mise en route"
+            elif e.get("mode") == "rotation":
+                r = e.get("rot")
+                if r and r.get("depuis"):
+                    depuis = dt.datetime.fromisoformat(r["depuis"]).astimezone()
+                    texte = (f"Mode rotation : {r['bande']} depuis {depuis:%H:%M}, "
+                             f"{r['n']} cycle{'s' if r['n'] > 1 else ''} sur {r['cycles']}")
+                else:
+                    texte = "Mode rotation : mise en route"
             else:
                 texte = f"Créneau en cours : depuis {c['debut']} → {c['bande']}" if c else "Aucun créneau"
             if e.get("lever"):
@@ -756,7 +887,7 @@ def fenetre():
                 lbl_soleil.config(text=f"Soleil à la station : lever {lv:%H:%M}, coucher {cc:%H:%M} (heure locale). "
                                        f"En ce moment : {e.get('periode')}. Les bandes cochées sont parcourues "
                                        "dans l'ordre, de la plus basse à la plus haute.")
-            if p and e.get("auto") and e.get("mode") != "propagation":
+            if p and e.get("auto") and e.get("mode") == "planifie":
                 quand = dt.datetime.fromisoformat(p["quand"])
                 jour = "" if quand.date() == dt.date.today() else " (demain)"
                 texte += f"   ·   prochain : {p['debut']}{jour} → {p['bande']}"
