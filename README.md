@@ -61,7 +61,11 @@ Dans tous les modes :
 - décompte jusqu'au prochain changement de bande ;
 - nombre de stations différentes reçues dans la dernière heure, bande par bande (`ALL_WSPR.TXT`) ;
 - passage manuel immédiat sur une bande (l'automatique se met en pause) ; journal ;
-- `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre.
+- `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre ;
+- `bandes_wspr.py --api [port]` : petite API HTTP (port 8078 par défaut) pour piloter Bandes WSPR
+  depuis une tablette : `GET /etat` (bande, décompte, réglages, stations reçues, services),
+  `POST /manuel {"bande": "20m"}`, `POST /reglages {"mode": "rotation", "auto": true, …}`.
+  Sans mot de passe : à n'ouvrir qu'au réseau local (pare-feu).
 
 Réglages : `~/.config/bandes-wspr.json`.
 
@@ -101,6 +105,8 @@ sudo git clone https://github.com/F4HXN/ats-mini-wspr /opt/ats-mini-wspr
    sudo systemctl daemon-reload
    sudo systemctl enable --now rigctld-ats calage-ats bandes-wspr
    ```
+   API pour la tablette (facultatif) : `sudo systemctl enable --now bandes-wspr-api`, et ouvrir
+   le port 8078 au réseau local seulement, par exemple `sudo ufw allow from 192.168.1.0/24 to any port 8078 proto tcp`.
 3. Lanceurs, icônes et dock : `sh /opt/ats-mini-wspr/bureau/installer.sh` (sans sudo, par l'utilisateur
    de la station). Il installe les lanceurs dans le menu et sur le bureau, et les ajoute au dock sous
    GNOME / Ubuntu ; ailleurs, épingler la fenêtre ouverte au dock.

@@ -3,6 +3,7 @@
 
     bandes_wspr.py            fenêtre : planning horaire, bande actuelle, passage manuel
     bandes_wspr.py --service  planificateur (service systemd « bandes-wspr »)
+    bandes_wspr.py --api [port]  API HTTP pour l'appli tablette (port 8078 par défaut)
 
 Le poste est piloté par rigctld (service « rigctld-ats », 127.0.0.1:4532), partagé avec
 WSJT-X réglé sur « Hamlib NET rigctl ». Les changements automatiques se font juste avant
@@ -535,6 +536,176 @@ def service():
         time.sleep(1)
 
 
+def decompte(e):
+    """Texte « Changement de bande dans … → bande » d'après l'état du service."""
+    if not e.get("auto") or e.get("attente"):
+        return ""
+    now = dt.datetime.now().astimezone()
+    suffixe = ""
+    if e.get("mode") == "propagation":
+        pr = e.get("prop")
+        if not (pr and pr.get("depuis")):
+            return ""
+        cfg = lire_config()
+        periode = e.get("periode", "nuit")
+        liste = cfg[periode]
+        depuis = dt.datetime.fromisoformat(pr["depuis"]).astimezone()
+        if pr["n"]:
+            cible = depuis + dt.timedelta(minutes=pr["max_min"])
+        else:
+            # N cycles entiers décodés : changement à la fin du cycle suivant
+            cible = max(now, premier_cycle(depuis) + dt.timedelta(minutes=2 * pr["vide_cycles"], seconds=115))
+            suffixe = " si toujours rien"
+        vers = liste[(liste.index(pr["bande"]) + 1) % len(liste)] if pr["bande"] in liste else liste[0]
+        # passage jour / nuit avant l'échéance ?
+        lever = dt.datetime.fromisoformat(e["lever"]).astimezone()
+        coucher = dt.datetime.fromisoformat(e["coucher"]).astimezone()
+        if periode == "jour":
+            bascule, autre, quoi = coucher, cfg["nuit"], "coucher du soleil"
+        else:
+            bascule = lever if lever > now else lever + dt.timedelta(days=1)
+            autre, quoi = cfg["jour"], "lever du soleil"
+        if bascule < cible:
+            cible = bascule
+            vers = pr["bande"] if pr["bande"] in autre else autre[0]
+            suffixe = f" ({quoi})"
+        if vers == pr["bande"]:
+            return ""
+    elif e.get("mode") == "rotation":
+        r = e.get("rot")
+        if not (r and r.get("depuis")):
+            return ""
+        liste = lire_config()["rotation"]
+        vers = liste[(liste.index(r["bande"]) + 1) % len(liste)] if r["bande"] in liste else liste[0]
+        if vers == r["bande"]:
+            return ""
+        depuis = dt.datetime.fromisoformat(r["depuis"]).astimezone()
+        # premier fin de cycle compté : plus d'une minute après l'arrivée sur la bande
+        prochaine = moment_changement(max(now, depuis + dt.timedelta(seconds=61)))
+        cible = prochaine + dt.timedelta(minutes=2 * (max(1, r["cycles"] - r["n"]) - 1))
+        x = r.get("rot_vide", 0)
+        if 0 < x < r["cycles"] and not r.get("d"):
+            # bande muette : quittée à la fin du cycle qui suit les X cycles entiers sans décodage
+            muette = max(now, premier_cycle(depuis) + dt.timedelta(minutes=2 * x, seconds=115))
+            if muette < cible:
+                cible, suffixe = muette, " si toujours rien"
+    else:
+        p = e.get("prochain")
+        if not p:
+            return ""
+        cible, vers = dt.datetime.fromisoformat(p["quand"]).astimezone(), p["bande"]
+    quand = moment_changement(cible)
+    return (f"Changement de bande dans {duree_texte((quand - now).total_seconds())} → {vers}"
+            f"{suffixe}   (à {quand:%H:%M:%S})")
+
+
+# ---------------------------------------------------------------- API réseau (appli tablette)
+
+PORT_API = 8078
+CLES_REGLAGES = {          # réglages modifiables par l'API : clé → type attendu
+    "auto": bool, "mode": str, "nuit": list, "jour": list, "rotation": list,
+    "vide_cycles": int, "max_min": int, "cycles": int, "rot_vide": int,
+}
+
+
+def lire_etat():
+    """État écrit par le service, avec « vieux » = vrai si le service ne tourne plus."""
+    try:
+        with open(ETAT, encoding="utf-8") as f:
+            e = json.load(f)
+        vieux = (dt.datetime.now() - dt.datetime.fromisoformat(e["maj"])).total_seconds() > 10
+    except (OSError, ValueError, KeyError):
+        e, vieux = {}, True
+    e["vieux"] = vieux
+    return e
+
+
+def resume():
+    """Tout ce qu'affiche la fenêtre, en un seul objet JSON."""
+    e = lire_etat()
+    cfg = lire_config()
+    vues = stations_par_bande(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1))
+    services = {}
+    for nom in SERVICES:
+        r = subprocess.run(["systemctl", "is-active", nom], capture_output=True, text=True)
+        services[nom] = r.stdout.strip() == "active"
+    return {
+        "etat": e,
+        "decompte": "" if e["vieux"] else decompte(e),
+        "reglages": {k: cfg[k] for k in CLES_REGLAGES},
+        "creneaux": cfg["creneaux"],
+        "bandes": list(BANDES),
+        "stations": {b: len(vues[b]) for b in BANDES if b in vues},
+        "stations_total": len(set().union(*vues.values())) if vues else 0,
+        "services": services,
+    }
+
+
+def api(port=PORT_API):
+    """Petit serveur HTTP pour l'appli tablette :
+        GET  /etat                       état, décompte, réglages, stations reçues, services
+        POST /manuel   {"bande": "20m"}  passage immédiat (met l'automatique en pause)
+        POST /reglages {"mode": "rotation", "auto": true, …}  réglages du planificateur
+    Le service « bandes-wspr » fait le travail : l'API ne fait que lire et écrire ses fichiers."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Requete(BaseHTTPRequestHandler):
+        def repondre(self, code, donnees):
+            corps = json.dumps(donnees, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(corps)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(corps)
+
+        def do_GET(self):  # noqa: N802
+            if self.path.split("?")[0] in ("/etat", "/"):
+                self.repondre(200, resume())
+            else:
+                self.repondre(404, {"erreur": "inconnu"})
+
+        def do_POST(self):  # noqa: N802
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 10_000:
+                    raise ValueError("requête trop longue")
+                d = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(d, dict):
+                    raise ValueError("objet JSON attendu")
+            except ValueError as ex:
+                self.repondre(400, {"erreur": str(ex)})
+                return
+            cfg = lire_config()
+            if self.path == "/manuel":
+                if d.get("bande") not in BANDES:
+                    self.repondre(400, {"erreur": "bande inconnue"})
+                    return
+                cfg.update(auto=False, manuel=d["bande"], manuel_n=cfg["manuel_n"] + 1)
+            elif self.path == "/reglages":
+                for k, v in d.items():
+                    t = CLES_REGLAGES.get(k)
+                    if t is None or not isinstance(v, t) or (t is int and isinstance(v, bool)):
+                        self.repondre(400, {"erreur": f"réglage refusé : {k}"})
+                        return
+                    if t is list and not all(b in BANDES for b in v):
+                        self.repondre(400, {"erreur": f"bande inconnue dans {k}"})
+                        return
+                    cfg[k] = v
+            else:
+                self.repondre(404, {"erreur": "inconnu"})
+                return
+            ecrire_json(CONFIG, cfg)
+            ecrire_json(CONFIG, lire_config())          # réglages ramenés dans leurs limites
+            self.repondre(200, resume())
+
+        def log_message(self, *args):
+            pass
+
+    print(f"API Bandes WSPR sur le port {port}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Requete).serve_forever()
+
+
 # ---------------------------------------------------------------- fenêtre
 
 def fenetre():
@@ -906,68 +1077,6 @@ def fenetre():
     txt.pack(fill="both", expand=True)
     dernier_journal = [None]
 
-    def decompte(e):
-        """Texte « Changement de bande dans … → bande » d'après l'état du service."""
-        if not e.get("auto") or e.get("attente"):
-            return ""
-        now = dt.datetime.now().astimezone()
-        suffixe = ""
-        if e.get("mode") == "propagation":
-            pr = e.get("prop")
-            if not (pr and pr.get("depuis")):
-                return ""
-            cfg = lire_config()
-            periode = e.get("periode", "nuit")
-            liste = cfg[periode]
-            depuis = dt.datetime.fromisoformat(pr["depuis"]).astimezone()
-            if pr["n"]:
-                cible = depuis + dt.timedelta(minutes=pr["max_min"])
-            else:
-                # N cycles entiers décodés : changement à la fin du cycle suivant
-                cible = max(now, premier_cycle(depuis) + dt.timedelta(minutes=2 * pr["vide_cycles"], seconds=115))
-                suffixe = " si toujours rien"
-            vers = liste[(liste.index(pr["bande"]) + 1) % len(liste)] if pr["bande"] in liste else liste[0]
-            # passage jour / nuit avant l'échéance ?
-            lever = dt.datetime.fromisoformat(e["lever"]).astimezone()
-            coucher = dt.datetime.fromisoformat(e["coucher"]).astimezone()
-            if periode == "jour":
-                bascule, autre, quoi = coucher, cfg["nuit"], "coucher du soleil"
-            else:
-                bascule = lever if lever > now else lever + dt.timedelta(days=1)
-                autre, quoi = cfg["jour"], "lever du soleil"
-            if bascule < cible:
-                cible = bascule
-                vers = pr["bande"] if pr["bande"] in autre else autre[0]
-                suffixe = f" ({quoi})"
-            if vers == pr["bande"]:
-                return ""
-        elif e.get("mode") == "rotation":
-            r = e.get("rot")
-            if not (r and r.get("depuis")):
-                return ""
-            liste = lire_config()["rotation"]
-            vers = liste[(liste.index(r["bande"]) + 1) % len(liste)] if r["bande"] in liste else liste[0]
-            if vers == r["bande"]:
-                return ""
-            depuis = dt.datetime.fromisoformat(r["depuis"]).astimezone()
-            # premier fin de cycle compté : plus d'une minute après l'arrivée sur la bande
-            prochaine = moment_changement(max(now, depuis + dt.timedelta(seconds=61)))
-            cible = prochaine + dt.timedelta(minutes=2 * (max(1, r["cycles"] - r["n"]) - 1))
-            x = r.get("rot_vide", 0)
-            if 0 < x < r["cycles"] and not r.get("d"):
-                # bande muette : quittée à la fin du cycle qui suit les X cycles entiers sans décodage
-                muette = max(now, premier_cycle(depuis) + dt.timedelta(minutes=2 * x, seconds=115))
-                if muette < cible:
-                    cible, suffixe = muette, " si toujours rien"
-        else:
-            p = e.get("prochain")
-            if not p:
-                return ""
-            cible, vers = dt.datetime.fromisoformat(p["quand"]).astimezone(), p["bande"]
-        quand = moment_changement(cible)
-        return (f"Changement de bande dans {duree_texte((quand - now).total_seconds())} → {vers}"
-                f"{suffixe}   (à {quand:%H:%M:%S})")
-
     stations_maj = [0.0]
 
     def afficher_stations():
@@ -1068,5 +1177,8 @@ def fenetre():
 if __name__ == "__main__":
     if "--service" in sys.argv:
         service()
+    elif "--api" in sys.argv:
+        i = sys.argv.index("--api")
+        api(int(sys.argv[i + 1]) if len(sys.argv) > i + 1 else PORT_API)
     else:
         fenetre()

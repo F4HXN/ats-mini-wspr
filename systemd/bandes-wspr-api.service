@@ -1,0 +1,12 @@
+[Unit]
+Description=Bandes WSPR : API HTTP pour l appli tablette (port 8078)
+After=bandes-wspr.service
+
+[Service]
+User=radio
+ExecStart=/usr/bin/python3 /opt/ats-mini-wspr/bandes_wspr.py --api 8078
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
