@@ -860,6 +860,7 @@ def fenetre():
     lbl_soleil = ttk.Label(cadre_prop, text="")
     lbl_soleil.grid(row=0, column=0, columnspan=len(BANDES) + 1, sticky="w")
     vars_bandes = {}
+    en_synchro = [False]        # vrai pendant que la fenêtre se recale sur la config : rien à réécrire
 
     def enregistrer_bandes():
         cfg = lire_config()
@@ -895,7 +896,8 @@ def fenetre():
         if not 1 <= vide <= 30:
             return
         cfg["vide_cycles"], cfg["max_min"] = vide, mx
-        ecrire_json(CONFIG, cfg)
+        if not en_synchro[0]:
+            ecrire_json(CONFIG, cfg)
 
     ttk.Label(ligne_durees, text="Bande suivante après").pack(side="left")
     ttk.Spinbox(ligne_durees, from_=1, to=30, increment=1, width=4, textvariable=var_vide,
@@ -941,7 +943,8 @@ def fenetre():
         lbl_cycles.config(text=f"cycles WSPR (soit {duree_texte(n * 120).replace(' 00 s', '')} par bande)")
         cfg = lire_config()
         cfg["cycles"] = n
-        ecrire_json(CONFIG, cfg)
+        if not en_synchro[0]:
+            ecrire_json(CONFIG, cfg)
 
     ttk.Label(ligne_cycles, text="Bande suivante après").pack(side="left")
     ttk.Spinbox(ligne_cycles, from_=1, to=360, increment=1, width=4, textvariable=var_cycles,
@@ -973,7 +976,8 @@ def fenetre():
             info = "(cycles entiers, changement à la fin du cycle suivant ; 0 = jamais)"
         lbl_muette.config(text=f"cycles WSPR sans aucun décodage  {info}")
         cfg["rot_vide"] = x
-        ecrire_json(CONFIG, cfg)
+        if not en_synchro[0]:
+            ecrire_json(CONFIG, cfg)
 
     ttk.Label(ligne_muette, text="Bande muette : suivante dès").pack(side="left")
     ttk.Spinbox(ligne_muette, from_=0, to=359, increment=1, width=4, textvariable=var_rot_vide,
@@ -1090,6 +1094,29 @@ def fenetre():
         lbl_stations.config(text="Stations reçues (dernière heure) : " + (
             "  ·  ".join(morceaux) + f"   — {total} au total" if morceaux else "aucune"))
 
+    def synchroniser(cfg):
+        """Cases et compteurs recalés sur la config : elle peut changer ailleurs (appli tablette, API)."""
+        for p in ("nuit", "jour"):
+            for b, v in vars_bandes[p].items():
+                if v.get() != (b in cfg[p]):
+                    v.set(b in cfg[p])
+        for b, v in vars_rot.items():
+            if v.get() != (b in cfg["rotation"]):
+                v.set(b in cfg["rotation"])
+        try:
+            if isinstance(racine.focus_get(), ttk.Spinbox):
+                return                          # saisie en cours dans un compteur : ne pas l'écraser
+        except (KeyError, tk.TclError):
+            pass
+        en_synchro[0] = True
+        try:
+            for var, cle in ((var_vide, "vide_cycles"), (var_max, "max_min"),
+                             (var_cycles, "cycles"), (var_rot_vide, "rot_vide")):
+                if var.get() != str(cfg[cle]):
+                    var.set(str(cfg[cle]))
+        finally:
+            en_synchro[0] = False
+
     def rafraichir():
         try:
             with open(ETAT, encoding="utf-8") as f:
@@ -1162,7 +1189,9 @@ def fenetre():
             txt.config(state="disabled")
         if e and var_auto.get() != e.get("auto", var_auto.get()) and not vieux:
             var_auto.set(e["auto"])
-        mode_cfg = lire_config()["mode"]
+        cfg_lue = lire_config()
+        synchroniser(cfg_lue)
+        mode_cfg = cfg_lue["mode"]
         if var_mode.get() != mode_cfg:
             var_mode.set(mode_cfg)
             montrer_mode()
