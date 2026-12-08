@@ -169,6 +169,32 @@ def decodages(bande, depuis_utc):
     return n
 
 
+def stations_par_bande(depuis_utc):
+    """Indicatifs distincts décodés par WSJT-X depuis l'instant donné, bande par bande (ALL_WSPR.TXT)."""
+    vues = {}
+    try:
+        with open(ALL_WSPR, encoding="utf-8", errors="replace") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            f.readline()
+            for l in f:
+                c = l.split()
+                if len(c) < 6:
+                    continue
+                try:
+                    t = dt.datetime.strptime(c[0] + c[1], "%y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
+                    freq = float(c[4]) * 1e6
+                except ValueError:
+                    continue
+                ind = c[5].strip("<>")
+                b = bande_de(freq)
+                if t >= depuis_utc and b and ind and ind != "...":
+                    vues.setdefault(b, set()).add(ind)
+    except OSError:
+        pass
+    return vues
+
+
 def _heure_ok(h):
     try:
         minutes(h)
@@ -532,6 +558,8 @@ def fenetre():
     lbl_bande.pack(anchor="w")
     lbl_creneau = ttk.Label(cadre_etat, text="")
     lbl_creneau.pack(anchor="w", pady=(4, 0))
+    lbl_stations = ttk.Label(cadre_etat, text="", wraplength=620)
+    lbl_stations.pack(anchor="w", pady=(4, 0))
     lbl_decompte = ttk.Label(cadre_etat, text="", font=("TkDefaultFont", 13, "bold"), foreground="#0076a5")
     lbl_decompte.pack(anchor="w", pady=(4, 0))
     lbl_attente = ttk.Label(cadre_etat, text="")
@@ -935,6 +963,19 @@ def fenetre():
         return (f"Changement de bande dans {duree_texte((quand - now).total_seconds())} → {vers}"
                 f"{suffixe}   (à {quand:%H:%M:%S})")
 
+    stations_maj = [0.0]
+
+    def afficher_stations():
+        """Stations distinctes reçues dans la dernière heure, par bande (relu toutes les 30 s)."""
+        if time.monotonic() - stations_maj[0] < 30:
+            return
+        stations_maj[0] = time.monotonic()
+        vues = stations_par_bande(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1))
+        morceaux = [f"{b} {len(vues[b])}" for b in BANDES if b in vues]
+        total = len(set().union(*vues.values())) if vues else 0
+        lbl_stations.config(text="Stations reçues (dernière heure) : " + (
+            "  ·  ".join(morceaux) + f"   — {total} au total" if morceaux else "aucune"))
+
     def rafraichir():
         try:
             with open(ETAT, encoding="utf-8") as f:
@@ -1012,6 +1053,7 @@ def fenetre():
             var_mode.set(mode_cfg)
             montrer_mode()
         afficher_calage()
+        afficher_stations()
         racine.after(1000, rafraichir)
 
     rafraichir()

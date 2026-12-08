@@ -59,6 +59,7 @@ Dans tous les modes :
 
 - changement uniquement entre deux cycles WSPR (fin de minute impaire, seconde ≥ 55) ;
 - décompte jusqu'au prochain changement de bande ;
+- nombre de stations différentes reçues dans la dernière heure, bande par bande (`ALL_WSPR.TXT`) ;
 - passage manuel immédiat sur une bande (l'automatique se met en pause) ; journal ;
 - `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre.
 
