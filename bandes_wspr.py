@@ -563,7 +563,7 @@ def fenetre():
     lbl_bande.pack(anchor="w")
     lbl_creneau = ttk.Label(cadre_etat, text="")
     lbl_creneau.pack(anchor="w", pady=(4, 0))
-    lbl_stations = ttk.Label(cadre_etat, text="", wraplength=620)
+    lbl_stations = ttk.Label(cadre_etat, text="", font=("TkDefaultFont", 14, "bold"), wraplength=620)
     lbl_stations.pack(anchor="w", pady=(4, 0))
     lbl_decompte = ttk.Label(cadre_etat, text="", font=("TkDefaultFont", 13, "bold"), foreground="#0076a5")
     lbl_decompte.pack(anchor="w", pady=(4, 0))
