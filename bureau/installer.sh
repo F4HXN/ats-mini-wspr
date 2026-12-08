@@ -9,14 +9,16 @@ mkdir -p "$apps" "$icones/scalable/apps" "$icones/128x128/apps"
 for n in bandes-wspr poste-ats; do
     cp "$depot/icones/$n.svg" "$icones/scalable/apps/$n.svg"
     cp "$depot/icones/$n.png" "$icones/128x128/apps/$n.png"
-    sed "s#/opt/ats-mini-wspr#$depot#" "$depot/bureau/$n.desktop" > "$apps/$n.desktop"
+    # chemin complet de l'icône : affichée même si le thème d'icônes n'est pas relu
+    sed -e "s#/opt/ats-mini-wspr#$depot#" -e "s#^Icon=.*#Icon=$icones/scalable/apps/$n.svg#" \
+        "$depot/bureau/$n.desktop" > "$apps/$n.desktop"
     bureau=$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Bureau")
     if [ -d "$bureau" ]; then
         cp "$apps/$n.desktop" "$bureau/" && chmod +x "$bureau/$n.desktop"
         gio set "$bureau/$n.desktop" metadata::trusted true 2>/dev/null || true
     fi
 done
-gtk-update-icon-cache -q -t "$icones" 2>/dev/null || true
+rm -f "$icones/icon-theme.cache"
 update-desktop-database -q "$apps" 2>/dev/null || true
 
 # Dock GNOME : ajout aux favoris s'ils n'y sont pas déjà.
