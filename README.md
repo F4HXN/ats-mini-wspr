@@ -64,7 +64,7 @@ Dans tous les modes :
 - `bandes_wspr.py --service` : le planificateur (service systemd), sans fenêtre ;
 - `bandes_wspr.py --api [port]` : petite API HTTP (port 8078 par défaut) pour piloter Bandes WSPR
   depuis une tablette : `GET /etat` (bande, décompte, réglages, stations reçues, services),
-  `POST /manuel {"bande": "20m"}`, `POST /reglages {"mode": "rotation", "auto": true, …}`.
+  `POST /manuel {"bande": "20m"}`, `POST /suivante`, `POST /reglages {"mode": "rotation", "auto": true, …}`.
   Sans mot de passe : à n'ouvrir qu'au réseau local (pare-feu).
 
 Réglages : `~/.config/bandes-wspr.json`.

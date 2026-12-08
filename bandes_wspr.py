@@ -61,6 +61,7 @@ DEFAUT = {
     ],
     "manuel": None,
     "manuel_n": 0,
+    "suivante_n": 0,                        # bouton « Suivante » : bande suivante de la liste du mode
     "mode": "planifie",                     # « planifie » ou « propagation »
     "nuit": ["80m", "60m", "40m"],
     "jour": ["40m", "30m", "20m", "17m", "15m", "12m", "10m"],
@@ -115,6 +116,11 @@ def lire_config():
         cfg["cycles"] = min(360, max(1, int(cfg["cycles"])))
     except (TypeError, ValueError):
         cfg["cycles"] = DEFAUT["cycles"]
+    for k in ("manuel_n", "suivante_n"):
+        try:
+            cfg[k] = int(cfg[k])
+        except (TypeError, ValueError):
+            cfg[k] = 0
     try:
         cfg["rot_vide"] = min(359, max(0, int(cfg["rot_vide"])))
     except (TypeError, ValueError):
@@ -320,6 +326,23 @@ def duree_texte(s):
     return f"{h} h {m:02d} min {s:02d} s" if h else f"{m} min {s:02d} s"
 
 
+def bande_suivante(cfg, actuelle, periode):
+    """Bande qui suit la bande actuelle dans la liste du mode en cours (nuit ou jour en mode auto,
+    bandes cochées en rotation, toutes les bandes en mode planifié), en boucle."""
+    if cfg["mode"] == "propagation":
+        liste = cfg[periode]
+    elif cfg["mode"] == "rotation":
+        liste = cfg["rotation"]
+    else:
+        liste = list(BANDES)
+    if actuelle in liste:
+        return liste[(liste.index(actuelle) + 1) % len(liste)]
+    if actuelle in BANDES:                  # hors de la liste : première bande au-dessus
+        f = BANDES[actuelle][0]
+        return next((b for b in liste if BANDES[b][0] > f), liste[0])
+    return liste[0]
+
+
 # ---------------------------------------------------------------- service
 
 def service():
@@ -334,6 +357,7 @@ def service():
     note("Démarrage du planificateur")
     applique = None          # clé du créneau déjà appliqué
     manuel_vu = None
+    suivante_vu = None
     auto_avant = None
     freq, erreur, dernier_poll = None, None, 0
     prop = None              # mode propagation : {"periode", "bande", "depuis" (UTC), "n" décodages,
@@ -367,6 +391,20 @@ def service():
                     erreur = f"passage manuel sur {cfg['manuel']} : {e}"
                     note("Échec du " + erreur)
             manuel_vu = cfg["manuel_n"]
+
+        # Bouton « Suivante » : bande suivante tout de suite, l'automatique continue depuis elle.
+        if cfg["suivante_n"] != suivante_vu:
+            if suivante_vu is not None:
+                try:
+                    actuelle = bande_de(lire_frequence())
+                    b = bande_suivante(cfg, actuelle, periode_de(dt.datetime.now(dt.timezone.utc))[0])
+                    freq = regler_bande(b)
+                    note(f"Bande suivante : {actuelle or 'hors bande'} → {b} ({freq / 1000:.1f} kHz)")
+                    erreur = None
+                except Exception as e:  # noqa: BLE001
+                    erreur = f"passage sur la bande suivante : {e}"
+                    note("Échec du " + erreur)
+            suivante_vu = cfg["suivante_n"]
 
         if time.monotonic() - dernier_poll > 5:
             dernier_poll = time.monotonic()
@@ -645,6 +683,7 @@ def api(port=PORT_API):
     """Petit serveur HTTP pour l'appli tablette :
         GET  /etat                       état, décompte, réglages, stations reçues, services
         POST /manuel   {"bande": "20m"}  passage immédiat (met l'automatique en pause)
+        POST /suivante                   bande suivante de la liste du mode (l'automatique continue)
         POST /reglages {"mode": "rotation", "auto": true, …}  réglages du planificateur
     Le service « bandes-wspr » fait le travail : l'API ne fait que lire et écrire ses fichiers."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -682,6 +721,8 @@ def api(port=PORT_API):
                     self.repondre(400, {"erreur": "bande inconnue"})
                     return
                 cfg.update(auto=False, manuel=d["bande"], manuel_n=cfg["manuel_n"] + 1)
+            elif self.path == "/suivante":
+                cfg["suivante_n"] += 1
             elif self.path == "/reglages":
                 for k, v in d.items():
                     t = CLES_REGLAGES.get(k)
@@ -730,8 +771,18 @@ def fenetre():
     # --- état
     cadre_etat = ttk.LabelFrame(principal, text="Poste", padding=10)
     cadre_etat.pack(fill="x")
-    lbl_bande = ttk.Label(cadre_etat, text="…", style="Grand.TLabel")
-    lbl_bande.pack(anchor="w")
+    ligne_bande = ttk.Frame(cadre_etat)
+    ligne_bande.pack(fill="x")
+    lbl_bande = ttk.Label(ligne_bande, text="…", style="Grand.TLabel")
+    lbl_bande.pack(side="left")
+
+    def suivante():
+        cfg = lire_config()
+        cfg["suivante_n"] += 1
+        ecrire_json(CONFIG, cfg)
+
+    style.configure("Suivante.TButton", font=("TkDefaultFont", 12, "bold"), padding=(10, 4))
+    ttk.Button(ligne_bande, text="Suivante →", style="Suivante.TButton", command=suivante).pack(side="left", padx=(16, 0))
     lbl_creneau = ttk.Label(cadre_etat, text="")
     lbl_creneau.pack(anchor="w", pady=(4, 0))
     lbl_stations = ttk.Label(cadre_etat, text="", font=("TkDefaultFont", 14, "bold"), wraplength=620)
