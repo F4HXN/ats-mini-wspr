@@ -161,6 +161,11 @@ def ecrire_wspr(cfg):
 def main():
     racine = tk.Tk(className="poste-ats")
     racine.title("Poste ATS Mini")
+    try:                                    # icône de la fenêtre (dock, barre des tâches)
+        racine.iconphoto(True, tk.PhotoImage(file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                               "icones", "poste-ats.png")))
+    except tk.TclError:
+        pass
     racine.minsize(640, 560)
     style = ttk.Style()
     style.configure("Freq.TLabel", font=("TkFixedFont", 34, "bold"))

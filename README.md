@@ -101,7 +101,9 @@ sudo git clone https://github.com/F4HXN/ats-mini-wspr /opt/ats-mini-wspr
    sudo systemctl daemon-reload
    sudo systemctl enable --now rigctld-ats calage-ats bandes-wspr
    ```
-3. Lanceurs : copier `bureau/*.desktop` dans `~/.local/share/applications/` (et sur le bureau).
+3. Lanceurs, icônes et dock : `sh /opt/ats-mini-wspr/bureau/installer.sh` (sans sudo, par l'utilisateur
+   de la station). Il installe les lanceurs dans le menu et sur le bureau, et les ajoute au dock sous
+   GNOME / Ubuntu ; ailleurs, épingler la fenêtre ouverte au dock.
 4. WSJT-X : Réglages → Radio → *Hamlib NET rigctl*, serveur `127.0.0.1:4532`, mode USB.
 
 ## Licence

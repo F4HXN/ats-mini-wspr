@@ -543,6 +543,11 @@ def fenetre():
 
     racine = tk.Tk(className="bandes-wspr")
     racine.title("Bandes WSPR — ATS Mini")
+    try:                                    # icône de la fenêtre (dock, barre des tâches)
+        racine.iconphoto(True, tk.PhotoImage(file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                               "icones", "bandes-wspr.png")))
+    except tk.TclError:
+        pass
     racine.minsize(660, 600)
     style = ttk.Style()
     style.configure("Grand.TLabel", font=("TkDefaultFont", 20, "bold"))
