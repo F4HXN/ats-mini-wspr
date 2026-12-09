@@ -18,6 +18,11 @@ Trois modes :
   - rotation : les bandes cochées sont parcourues tour à tour, en changeant de bande
     tous les N cycles WSPR (un cycle = 2 min) ; une bande muette (aucun décodage en X cycles
     entiers, X < N, 0 = jamais) est quittée plus tôt.
+
+Bouton « Pause émission » : à mettre avant d'émettre avec la station radio (antenne commune
+ou proche : l'antenne de l'ATS Mini est débranchée). Plus aucun changement automatique de
+bande, avertissement en quatre langues en haut de la fenêtre et dans l'API ; à la reprise,
+les décomptes de la bande repartent de zéro (les cycles de la pause ne comptent pas).
 """
 
 import datetime as dt
@@ -70,6 +75,19 @@ DEFAUT = {
     "rotation": ["40m", "30m", "20m"],      # mode rotation : bandes parcourues tour à tour
     "cycles": 5,                            # cycles WSPR (2 min) sur chaque bande
     "rot_vide": 2,                          # rotation : bande muette quittée après X cycles (0 = jamais)
+    "pause_tx": False,                      # pause : la station radio émet, antenne de l'ATS Mini débranchée
+}
+
+# Avertissement affiché pendant la pause émission (fenêtre, API, pages web).
+AVERTISSEMENT = {
+    "fr": "Station WSPR en pause : la station radio est en émission, ce qui risque "
+          "d'endommager le récepteur ATS Mini.",
+    "en": "WSPR station paused: the radio station is transmitting, which could "
+          "damage the ATS Mini receiver.",
+    "it": "Stazione WSPR in pausa: la stazione radio è in trasmissione, il che potrebbe "
+          "danneggiare il ricevitore ATS Mini.",
+    "es": "Estación WSPR en pausa: la estación de radio está transmitiendo, lo que podría "
+          "dañar el receptor ATS Mini.",
 }
 
 
@@ -125,6 +143,7 @@ def lire_config():
         cfg["rot_vide"] = min(359, max(0, int(cfg["rot_vide"])))
     except (TypeError, ValueError):
         cfg["rot_vide"] = DEFAUT["rot_vide"]
+    cfg["pause_tx"] = cfg["pause_tx"] is True
     return cfg
 
 
@@ -365,10 +384,28 @@ def service():
     rot = None               # mode rotation : {"bande", "depuis" (UTC), "n" cycles faits, "vu",
                              #                  "d" décodages, "a" cycles entiers déjà décodés}
     dernier_compte = 0
+    pause_vue = None
+    pause_depuis = None
 
     while True:
         now = dt.datetime.now()
         cfg = lire_config()
+        pause = cfg["pause_tx"]
+
+        # Pause émission (bouton) : plus de changement automatique de bande.
+        if pause != pause_vue:
+            if pause:
+                pause_depuis = now
+                note("Pause émission : la station radio émet, station WSPR en pause")
+            elif pause_vue is not None:
+                utc = dt.datetime.now(dt.timezone.utc)
+                # les cycles de la pause ne comptent pas : décomptes repris à zéro sur la bande
+                if prop and prop["depuis"]:
+                    prop.update(depuis=utc, n=0, c=0)
+                if rot and rot["depuis"]:
+                    rot.update(depuis=utc, d=0, a=0)
+                note("Fin de la pause émission : reprise de la station WSPR")
+            pause_vue = pause
         actif, debut, prochain, t_prochain = creneau_actif(cfg, now)
         cle = f"{debut:%Y-%m-%d %H:%M} {actif['bande']}" if actif else None
 
@@ -420,7 +457,7 @@ def service():
         attente = None
         maintenant_utc = dt.datetime.now(dt.timezone.utc)
         periode, lever, coucher = periode_de(maintenant_utc)
-        if cfg["auto"] and cfg["mode"] == "propagation" and freq is not None:
+        if cfg["auto"] and cfg["mode"] == "propagation" and freq is not None and not pause:
             liste = cfg[periode]
             actuelle = bande_de(freq)
             if prop is None or prop["periode"] != periode or prop["bande"] not in liste:
@@ -475,7 +512,7 @@ def service():
                             note("Échec du " + erreur + " (nouvel essai au prochain cycle)")
                             time.sleep(5)
 
-        if cfg["auto"] and cfg["mode"] == "rotation" and freq is not None:
+        if cfg["auto"] and cfg["mode"] == "rotation" and freq is not None and not pause:
             liste = cfg["rotation"]
             actuelle = bande_de(freq)
             if rot is None or rot["bande"] not in liste:
@@ -535,7 +572,8 @@ def service():
                                 rot["n"] -= 1
                                 time.sleep(5)
 
-        if cfg["auto"] and cfg["mode"] == "planifie" and actif and cle != applique and freq is not None:
+        if (cfg["auto"] and cfg["mode"] == "planifie" and actif and cle != applique and freq is not None
+                and not pause):
             voulu = BANDES[actif["bande"]][0]
             if abs(freq - voulu) <= TOLERANCE_HZ:
                 applique = cle                       # déjà sur la bonne fréquence
@@ -569,6 +607,7 @@ def service():
             "prochain": dict(prochain, quand=t_prochain.isoformat(timespec="minutes")) if prochain else None,
             "attente": attente,
             "erreur": erreur,
+            "pause_tx": pause_depuis.isoformat(timespec="seconds") if pause else None,
             "journal": journal,
         })
         time.sleep(1)
@@ -576,7 +615,7 @@ def service():
 
 def decompte(e):
     """Texte « Changement de bande dans … → bande » d'après l'état du service."""
-    if not e.get("auto") or e.get("attente"):
+    if not e.get("auto") or e.get("attente") or e.get("pause_tx"):
         return ""
     now = dt.datetime.now().astimezone()
     suffixe = ""
@@ -642,7 +681,7 @@ def decompte(e):
 PORT_API = 8078
 CLES_REGLAGES = {          # réglages modifiables par l'API : clé → type attendu
     "auto": bool, "mode": str, "nuit": list, "jour": list, "rotation": list,
-    "vide_cycles": int, "max_min": int, "cycles": int, "rot_vide": int,
+    "vide_cycles": int, "max_min": int, "cycles": int, "rot_vide": int, "pause_tx": bool,
 }
 
 
@@ -676,6 +715,7 @@ def resume():
         "stations": {b: len(vues[b]) for b in BANDES if b in vues},
         "stations_total": len(set().union(*vues.values())) if vues else 0,
         "services": services,
+        "avertissement": AVERTISSEMENT if cfg["pause_tx"] else None,
     }
 
 
@@ -685,6 +725,7 @@ def api(port=PORT_API):
         POST /manuel   {"bande": "20m"}  passage immédiat (met l'automatique en pause)
         POST /suivante                   bande suivante de la liste du mode (l'automatique continue)
         POST /reglages {"mode": "rotation", "auto": true, …}  réglages du planificateur
+                       {"pause_tx": true}  pause émission (« avertissement » fr, en, it, es dans /etat)
     Le service « bandes-wspr » fait le travail : l'API ne fait que lire et écrire ses fichiers."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -768,9 +809,26 @@ def fenetre():
     principal = ttk.Frame(racine, padding=12)
     principal.pack(fill="both", expand=True)
 
+    # --- bandeau d'avertissement pendant la pause émission (cadre uniforme, caché le reste du temps)
+    bandeau = tk.Frame(principal, bg="#fdecea", highlightthickness=2, highlightbackground="#c0392b",
+                       highlightcolor="#c0392b", padx=10, pady=8)
+    tk.Label(bandeau, text="⚠  ÉMISSION EN COURS — TRANSMITTING — IN TRASMISSIONE — TRANSMITIENDO",
+             bg="#fdecea", fg="#a93226", font=("TkDefaultFont", 12, "bold")).pack(anchor="w")
+    for langue in ("fr", "en", "it", "es"):
+        tk.Label(bandeau, text=AVERTISSEMENT[langue], bg="#fdecea", fg="#5b1a14", justify="left",
+                 wraplength=600, font=("TkDefaultFont", 10, "bold" if langue == "fr" else "normal")
+                 ).pack(anchor="w", pady=(3, 0))
+
     # --- état
     cadre_etat = ttk.LabelFrame(principal, text="Poste", padding=10)
     cadre_etat.pack(fill="x")
+
+    def montrer_pause(en_pause):
+        btn_pause.config(text="▶ Reprendre le WSPR" if en_pause else "⏸ Pause émission")
+        if en_pause and not bandeau.winfo_ismapped():
+            bandeau.pack(fill="x", pady=(0, 8), before=cadre_etat)
+        elif not en_pause and bandeau.winfo_ismapped():
+            bandeau.pack_forget()
     ligne_bande = ttk.Frame(cadre_etat)
     ligne_bande.pack(fill="x")
     lbl_bande = ttk.Label(ligne_bande, text="…", style="Grand.TLabel")
@@ -783,6 +841,15 @@ def fenetre():
 
     style.configure("Suivante.TButton", font=("TkDefaultFont", 12, "bold"), padding=(10, 4))
     ttk.Button(ligne_bande, text="Suivante →", style="Suivante.TButton", command=suivante).pack(side="left", padx=(16, 0))
+
+    def basculer_pause():
+        cfg = lire_config()
+        cfg["pause_tx"] = not cfg["pause_tx"]
+        ecrire_json(CONFIG, cfg)
+        montrer_pause(cfg["pause_tx"])
+
+    btn_pause = ttk.Button(ligne_bande, style="Suivante.TButton", command=basculer_pause)
+    btn_pause.pack(side="left", padx=(10, 0))
     lbl_creneau = ttk.Label(cadre_etat, text="")
     lbl_creneau.pack(anchor="w", pady=(4, 0))
     lbl_stations = ttk.Label(cadre_etat, text="", font=("TkDefaultFont", 14, "bold"), wraplength=620)
@@ -1211,6 +1278,9 @@ def fenetre():
                     texte = "Mode rotation : mise en route"
             else:
                 texte = f"Créneau en cours : depuis {c['debut']} → {c['bande']}" if c else "Aucun créneau"
+            if e.get("pause_tx"):
+                depuis = dt.datetime.fromisoformat(e["pause_tx"])
+                texte = f"Pause émission depuis {depuis:%H:%M} : changements de bande suspendus   ·   " + texte
             if e.get("lever"):
                 lv = dt.datetime.fromisoformat(e["lever"]).astimezone()
                 cc = dt.datetime.fromisoformat(e["coucher"]).astimezone()
@@ -1242,6 +1312,7 @@ def fenetre():
             var_auto.set(e["auto"])
         cfg_lue = lire_config()
         synchroniser(cfg_lue)
+        montrer_pause(cfg_lue["pause_tx"])
         mode_cfg = cfg_lue["mode"]
         if var_mode.get() != mode_cfg:
             var_mode.set(mode_cfg)
