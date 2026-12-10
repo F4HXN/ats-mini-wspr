@@ -14,12 +14,18 @@ L'erreur de l'ATS Mini n'est pas proportionnelle à la fréquence (mesuré le 05
 −70 Hz sur 20 m et +70 Hz sur 40 m, effet du BFO plutôt que du quartz) : chaque bande a sa propre
 correction (etat["bandes"]), mesurée sur ses propres spots. « ppm » sert aux bandes pas encore mesurées.
 
+Supervision : chaque commande CAT qui passe par le relais (et sa réponse) est notée avec le
+logiciel qui l'envoie ; GET http://127.0.0.1:8079/etat?depuis=N (local seulement) rend les
+logiciels connectés, la correction et le trafic après N. L'API de Bandes WSPR le relaie sur le
+réseau (/trafic) pour la fenêtre supervision_ats.py.
+
 Convention : e = (fréquence vraie − fréquence affichée) / fréquence affichée.
 Pour recevoir la fréquence vraie T, on affiche D = T / (1 + e).
 """
 
 import collections
 import datetime as dt
+import glob
 import json
 import os
 import re
@@ -135,6 +141,105 @@ NOMBRE = re.compile(r"^\d+(?:\.\d+)?$")
 vus = set()
 
 
+# ---------------------------------------------------------------- supervision
+
+ECOUTE_SUPERVISION = ("127.0.0.1", 8079)
+trafic = collections.deque(maxlen=1500)     # {"n", "t", "client", "port", "sens", "texte"}
+connectes = {}                              # id → {"nom", "port", "depuis", "commandes"}
+verrou_trafic = threading.Lock()
+compteur = [0, 0]                           # dernier n du trafic, dernier id de client
+
+
+def nom_client(sc):
+    """Logiciel à l'autre bout d'une connexion locale : retrouvé par son socket dans /proc."""
+    try:
+        port = sc.getpeername()[1]
+        locale = f":{port:04X}"                 # côté client de la connexion : port local = port distant vu ici
+        inode = None
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            with open(table) as f:
+                next(f)
+                for ligne in f:
+                    c = ligne.split()
+                    if c[1].endswith(locale) and c[2].endswith(f":{sc.getsockname()[1]:04X}"):
+                        inode = c[9]
+                        break
+            if inode:
+                break
+        if not inode:
+            return f"client :{port}"
+        lien = f"socket:[{inode}]"
+        for fd in glob.glob("/proc/[0-9]*/fd/*"):
+            try:
+                if os.readlink(fd) != lien:
+                    continue
+            except OSError:
+                continue
+            pid = fd.split("/")[2]
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                arguments = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            nom = os.path.basename(arguments[0]) if arguments else "?"
+            script = next((os.path.basename(a) for a in arguments[1:] if a.endswith(".py")), "")
+            if nom == "wsjtx":
+                return "WSJT-X"
+            if script == "bandes_wspr.py":
+                return "Bandes WSPR (service)" if "--service" in arguments else "Bandes WSPR"
+            if script == "poste_ats.py":
+                return "Poste ATS"
+            if nom in ("sshd", "ssh") or nom.startswith("sshd"):
+                return "PC distant (SSH)"
+            return script or nom
+        return f"client :{port}"
+    except (OSError, ValueError, IndexError):
+        return "client"
+
+
+def noter(ident, sens, texte):
+    with verrou_trafic:
+        compteur[0] += 1
+        c = connectes.get(ident, {})
+        trafic.append({"n": compteur[0], "t": round(time.time(), 3), "client": c.get("nom", "?"),
+                       "port": c.get("port"), "sens": sens, "texte": texte})
+        if sens == "→" and c:
+            c["commandes"] += 1
+
+
+def supervision():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class Requete(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            u = urlparse(self.path)
+            if u.path not in ("/", "/etat"):
+                self.send_error(404)
+                return
+            try:
+                depuis = int(parse_qs(u.query).get("depuis", ["0"])[0])
+            except ValueError:
+                depuis = 0
+            with verrou_trafic:
+                evts = [e for e in trafic if e["n"] > depuis]
+                clients = [dict(c, id=i) for i, c in connectes.items()]
+            with verrou:
+                correction = {"ppm": etat.get("ppm"), "bandes": etat.get("bandes", {}),
+                              "auto": etat.get("auto"), "mesure": etat.get("mesure")}
+            corps = json.dumps({
+                "heure": time.time(), "dernier": compteur[0],
+                "clients": clients, "correction": correction, "trafic": evts[-800:],
+            }, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(corps)))
+            self.end_headers()
+            self.wfile.write(corps)
+
+        def log_message(self, *args):
+            pass
+
+    ThreadingHTTPServer(ECOUTE_SUPERVISION, Requete).serve_forever()
+
+
 def client(sc):
     try:
         sb = socket.create_connection(RIGCTLD, timeout=10)
@@ -143,6 +248,11 @@ def client(sc):
         sc.close()
         return
     sb.settimeout(None)
+    with verrou_trafic:
+        compteur[1] += 1
+        ident = compteur[1]
+        connectes[ident] = {"nom": nom_client(sc), "port": ECOUTE[1],
+                            "depuis": round(time.time(), 1), "commandes": 0}
     attentes = collections.deque()       # réponses de lecture de fréquence à corriger : "etendu" / "simple"
 
     def montant():
@@ -150,6 +260,7 @@ def client(sc):
         try:
             for brut in f:
                 ligne = brut.decode(errors="replace").rstrip("\r\n")
+                noter(ident, "→", ligne)
                 pre, reste = "", ligne.lstrip()
                 if reste[:1] in "+;|,":
                     pre, reste = reste[0], reste[1:]
@@ -190,6 +301,7 @@ def client(sc):
                     elif NOMBRE.match(ligne.strip()):
                         ligne = str(vers_logiciel(ligne.strip()))
                         attentes.popleft()
+                noter(ident, "←", ligne)
                 sc.sendall((ligne + "\n").encode())
         except OSError:
             pass
@@ -204,6 +316,8 @@ def client(sc):
     t.start()
     descendant()
     t.join(2)
+    with verrou_trafic:
+        connectes.pop(ident, None)
     sb.close()
     sc.close()
 
@@ -369,6 +483,7 @@ def main():
     charger()
     sauver()
     threading.Thread(target=boucle_mesure, daemon=True).start()
+    threading.Thread(target=supervision, daemon=True).start()
     relais()
 
 

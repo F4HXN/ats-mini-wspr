@@ -33,6 +33,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 
 CONFIG = os.path.expanduser("~/.config/bandes-wspr.json")
 ETAT = os.path.expanduser("~/.local/state/bandes-wspr/etat.json")
@@ -722,6 +723,7 @@ def resume():
 def api(port=PORT_API):
     """Petit serveur HTTP pour l'appli tablette :
         GET  /etat                       état, décompte, réglages, stations reçues, services
+        GET  /trafic?depuis=N            supervision du CAT (logiciels connectés, commandes, réponses)
         POST /manuel   {"bande": "20m"}  passage immédiat (met l'automatique en pause)
         POST /suivante                   bande suivante de la liste du mode (l'automatique continue)
         POST /reglages {"mode": "rotation", "auto": true, …}  réglages du planificateur
@@ -742,6 +744,14 @@ def api(port=PORT_API):
         def do_GET(self):  # noqa: N802
             if self.path.split("?")[0] in ("/etat", "/"):
                 self.repondre(200, resume())
+            elif self.path.split("?")[0] == "/trafic":
+                # supervision du CAT : relayée depuis calage-ats (127.0.0.1:8079, local seulement)
+                requete = self.path.split("?", 1)[1] if "?" in self.path else ""
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:8079/etat?{requete}", timeout=3) as r:
+                        self.repondre(200, json.load(r))
+                except (OSError, ValueError) as ex:
+                    self.repondre(503, {"erreur": f"calage-ats injoignable : {ex}"})
             else:
                 self.repondre(404, {"erreur": "inconnu"})
 

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="#1f2937"/>
+  <rect x="32" y="40" width="192" height="176" rx="16" fill="#0b1726" stroke="#9ca3af" stroke-width="6"/>
+  <g font-family="DejaVu Sans Mono, monospace" font-size="20" font-weight="bold">
+    <text x="48" y="78" fill="#0ea5e9">→ F 7038600</text>
+    <text x="48" y="106" fill="#9ca3af">← RPRT 0</text>
+    <text x="48" y="134" fill="#0ea5e9">→ M USB</text>
+    <text x="48" y="162" fill="#9ca3af">← RPRT 0</text>
+    <text x="48" y="190" fill="#f87171">→ T 1</text>
+  </g>
+  <circle cx="196" cy="70" r="14" fill="#22c55e"/>
+</svg>

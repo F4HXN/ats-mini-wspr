@@ -9,6 +9,7 @@ une station d'écoute **WSPR** autonome avec WSJT-X, pilotée en CAT.
 | `poste_ats.py` — **Poste ATS Mini** | interface graphique de commande du poste |
 | `bandes_wspr.py` — **Bandes WSPR** | changement de bande selon un planning horaire (propagation) |
 | `calage_ats.py` — **Calage ATS** | correction automatique de la fréquence d'après les spots WSPR |
+| `supervision_ats.py` — **Supervision ATS Mini** | trafic CAT des logiciels connectés, en clair |
 
 ![Poste ATS Mini](captures/poste-ats-mini.png)
 ![Bandes WSPR](captures/bandes-wspr.png)
@@ -111,6 +112,19 @@ sudo git clone https://github.com/F4HXN/ats-mini-wspr /opt/ats-mini-wspr
    de la station). Il installe les lanceurs dans le menu et sur le bureau, et les ajoute au dock sous
    GNOME / Ubuntu ; ailleurs, épingler la fenêtre ouverte au dock.
 4. WSJT-X : Réglages → Radio → *Hamlib NET rigctl*, serveur `127.0.0.1:4532`, mode USB.
+
+## Supervision ATS Mini
+
+`supervision_ats.py` (lanceur « Supervision ATS Mini ») montre le trafic CAT qui passe par le relais
+calage-ats : logiciels connectés (WSJT-X, Bandes WSPR, Poste ATS…), correction de fréquence,
+et chaque commande avec sa réponse, en clair (« Fréquence → 7.0386 MHz »…).
+Les lectures répétitives (f, m, t, l…) peuvent être masquées.
+
+- Le relais publie l'état sur 127.0.0.1:8079 (local seulement) ;
+- l'API de Bandes WSPR le relaie en lecture seule : `GET http://<hôte>:8078/trafic?depuis=N`.
+
+Sur la machine de la station, la fenêtre lit le port local ; depuis un autre PC :
+`python3 supervision_ats.py <hôte>`.
 
 ## Licence
 

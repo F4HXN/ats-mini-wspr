@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Supervision ATS Mini
+Comment=Trafic CAT de l ATS Mini : logiciels connectés, commandes et réponses en clair
+Exec=/usr/bin/python3 /opt/ats-mini-wspr/supervision_ats.py
+Icon=supervision-ats
+Terminal=false
+Categories=Utility;HamRadio;
+StartupWMClass=supervision-ats
